@@ -35,7 +35,8 @@ int model_snapshot_restore(const ModelSnapshot *model,
 
 /* Format v1: strict ASCII tokens, hexadecimal double values, fixed tanh /
  * Softmax / logits_lse_v1 / pixel_div_255 / SGD conventions. This is a model
- * export, not a resumable training checkpoint. No optimizer/RNG state.
+ * export, not a resumable training checkpoint. The stored batch size
+ * distinguishes per-example and mini-batch SGD. No optimizer/RNG state.
  * Numeric locale must be C (the application's default).
  * Save replaces the caller-owned path only after a complete verified write.
  * A pre-existing path.tmp causes failure and is never removed or overwritten.

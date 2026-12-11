@@ -1,4 +1,4 @@
-/* 主程序（逐样本SGD）：参数解析 → 数据预检 → 分层划分 → 初始化 → 逐轮训练和验证 → 恢复并测试最佳模型。
+/* 主程序（小批量 SGD）：参数解析 → 数据预检 → 分层划分 → 初始化 → 逐轮训练和验证 → 恢复并测试最佳模型。
  * 默认数据路径相对于项目根目录。用户也可指定训练集和测试集路径。
  * MAX_HIDDEN、MAX_EPOCHS 是命令行允许的资源上限，不是网络的数学限制。 */
 #include "data.h"
@@ -19,7 +19,8 @@
 #define DATA_DIRECTORY "dataset/"
 #define MAX_HIDDEN MODEL_MAX_HIDDEN
 #define MAX_EPOCHS 10000
-//本版本运行配置；种子固定为 42、批次固定为1，二者不放入可选参数
+#define MAX_BATCH_SIZE 10000
+// 本版本运行配置。固定种子使数据划分和初始权重可复现。
 typedef struct {
     const char *data_path;  // 原训练 CSV 的路径；程序还会从中划出验证成员
     const char *test_path;  // 独立测试 CSV 的路径，只在训练全部结束后评估模型
@@ -29,6 +30,7 @@ typedef struct {
     int patience;          // 0 disables early stopping
     double min_delta;      // absolute significant validation Loss improvement
     const char *model_dir; // parent for a unique per-run model directory
+    int batch_size; // 累计多少个样本的梯度后更新参数。
 } Config;
 
 /*
@@ -46,9 +48,10 @@ static void print_usage(const char *program)
            "  --patience N          No-progress epochs, 0..10000 (default: 5; 0=off)\n"
            "  --min-delta VALUE     Finite nonnegative improvement (default: 0.0001)\n"
            "  --model-dir PATH      Model output parent (default: models)\n"
+           "  --batch-size N        Examples per update, 1..10000 (default: 32)\n"
            "  --help                Show this help without training\n"
            "Seed is fixed at 42. Stratified split: 80%% train / 20%% validation.\n"
-           "SGD uses batch_size=1 and file order. Final test uses the best validation model.\n",
+           "Mini-batch SGD uses file order and the actual size of the final batch. Final test uses the best validation model.\n",
            program, MAX_HIDDEN, MAX_EPOCHS);
 }
 
@@ -86,7 +89,7 @@ static int parse_options(int argc, char **argv, Config *config)
     // 选项数组的下标对应下面 switch 的分支编号。
     const char *names[] = {"--dataset", "--hidden", "--epochs",
                            "--learning-rate", "--test-dataset", "--patience",
-                           "--min-delta", "--model-dir"};
+                           "--min-delta", "--model-dir", "--batch-size"};
     // 用位集合记录已经出现的选项：第 k 位为 1 表示第 k 个选项已经设置。
     unsigned int seen = 0;
     // 跳过程序名，从 argv[1] 开始，每次同时消费一个选项和紧随其后的值。
@@ -161,6 +164,10 @@ static int parse_options(int argc, char **argv, Config *config)
         case 7:
             valid = *value != '\0';
             config->model_dir = value;
+            break;
+        case 8:
+            valid = parse_unsigned(value, MAX_BATCH_SIZE, &number) && number > 0;
+            config->batch_size = (int)number;
             break;
         }
         if(!valid)
@@ -348,7 +355,7 @@ int main(int argc, char **argv)
 {
     // 设置默认文件路径、隐藏层 32、训练 10 轮、学习率 0.01。
     Config config = {DATA_DIRECTORY "train.csv", DATA_DIRECTORY "test.csv",
-                     32, 10, 0.01, 5, 0.0001, "models"};
+                     32, 10, 0.01, 5, 0.0001, "models", 32};
     // 单独请求帮助时直接输出用法并退出，不打开数据文件，更不会开始训练。
     if(argc == 2 && strcmp(argv[1], "--help") == 0)
     {
@@ -423,11 +430,11 @@ int main(int argc, char **argv)
     // 输出实际配置与三部分样本数；刷新缓冲区后用户才能及时看到信息。
     if(printf("MLP %d -> %d -> %d | tanh / Softmax / cross entropy\n"
               "Dataset: %s\nTrain: %d | validation: %d | test: %d\n"
-              "SGD batch_size=1 | file order | seed=42\n"
+              "SGD batch_size=%d | file order | seed=42\n"
               "Max epochs: %d | learning_rate=%.*g\n"
               "Patience: %d | min_delta=%.*g | model: %s\n",
               DATA_PIXELS, config.hidden, DATA_CLASSES, config.data_path,
-              training_samples, validation_samples, test_samples,
+              training_samples, validation_samples, test_samples, config.batch_size,
               config.epochs, DBL_DECIMAL_DIG, config.learning_rate,
               config.patience, DBL_DECIMAL_DIG, config.min_delta, model_path) < 0 || fflush(stdout) != 0)
         goto output_error;
@@ -437,11 +444,11 @@ int main(int argc, char **argv)
     {
         // 先用 NaN 标记尚未产生有效损失，失败时不会把旧值误当本轮结果。
         double mean_loss = NAN;
-        // 批次大小传 1：每个训练样本依次前向、反向、更新四组参数，再处理下一个样本。
+        // 每批累计样本梯度，按实际批量取平均后再更新四组参数。
         clock_t training_started = clock();
         int samples = train_epoch_selected(config.data_path, weight_in, weight_mid,
                                            bias_hid, bias_out, DATA_PIXELS, config.hidden,
-                                           DATA_CLASSES, 1, config.learning_rate, &mean_loss,
+                                           DATA_CLASSES, config.batch_size, config.learning_rate, &mean_loss,
                                            training, expected_samples);
         // 训练计时包含读训练数据和更新，截止到验证开始之前。
         clock_t training_finished = clock();
@@ -483,7 +490,7 @@ int main(int argc, char **argv)
         {
             ModelMetadata metadata = {
                 .best_epoch = control.best_epoch, .max_epochs = config.epochs,
-                .patience = config.patience, .seed = 42, .batch_size = 1,
+                .patience = config.patience, .seed = 42, .batch_size = config.batch_size,
                 .training_samples = training_samples, .validation_samples = validation_samples,
                 .learning_rate = config.learning_rate, .min_delta = config.min_delta,
                 .validation_loss = validation_loss
