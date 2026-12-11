@@ -18,6 +18,7 @@ typedef struct {
     int best_epoch, max_epochs, patience;
     int seed, batch_size, training_samples, validation_samples;
     double learning_rate, min_delta, validation_loss;
+    double momentum; // Zero for v1 SGD exports.
 } ModelMetadata;
 
 /* All functions except release return 1 on success and 0 on failure.
@@ -33,9 +34,9 @@ int model_snapshot_capture(ModelSnapshot *model,
 int model_snapshot_restore(const ModelSnapshot *model,
     double *weight_in, double *weight_mid, double *bias_hid, double *bias_out);
 
-/* Format v1: strict ASCII tokens, hexadecimal double values, fixed tanh /
- * Softmax / logits_lse_v1 / pixel_div_255 / SGD conventions. This is a model
- * export, not a resumable training checkpoint. No optimizer/RNG state.
+/* Formats v1 (SGD) and v2 (momentum) use strict ASCII tokens and
+ * hexadecimal doubles. V2 includes beta, but does not include velocity or
+ * random state. Exports are for inference, not resumable checkpoints.
  * Numeric locale must be C (the application's default).
  * Save replaces the caller-owned path only after a complete verified write.
  * A pre-existing path.tmp causes failure and is never removed or overwritten.

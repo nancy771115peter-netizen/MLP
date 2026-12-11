@@ -27,6 +27,23 @@ int train_epoch_selected(
     int batch_size, double learning_rate, double *mean_loss,
     const unsigned char *selected, int row_count);
 
+/* 速度与四组参数一一对应；训练开始前清零，跨样本和轮次保留。
+ * 调用者独占 storage，并在任何退出路径释放它。 */
+typedef struct {
+    double *storage;
+    int hidden_size;
+    double coefficient;
+} MomentumState;
+
+int momentum_init(MomentumState *state, int hidden_size, double coefficient);
+void momentum_release(MomentumState *state);
+
+int train_epoch_with_momentum(
+    const char *data_path,
+    double *weight_in, double *weight_mid, double *bias_hid, double *bias_out,
+    int size_in, int size_hid, int size_out, double learning_rate, double *mean_loss,
+    const unsigned char *selected, int row_count, MomentumState *momentum);
+
 /* Forward-only evaluation with a frozen model. selected==NULL evaluates all
  * rows; otherwise 1=evaluate, 0=skip. Returns evaluated count, or -1 on error
  * (including an empty selection). Outputs are written only on success.

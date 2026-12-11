@@ -130,7 +130,57 @@ static void update_batch(
     zero_gradients(batch_grad, size);
 }
 
-// 读取一遍 CSV，按 batch_size 个样本更新一次参数
+// 按 W1、W2、b1、b2 的顺序为各参数分配速度，并在第一轮前统一清零。
+int momentum_init(MomentumState *state, int hidden_size, double coefficient)
+{
+    if(state == NULL || state->storage != NULL || hidden_size <= 0 ||
+       hidden_size > INT_MAX / DATA_PIXELS || !isfinite(coefficient) ||
+       coefficient <= 0.0 || coefficient >= 1.0)
+        return 0;
+    size_t weight_count = (size_t)hidden_size * (DATA_PIXELS + DATA_CLASSES + 1);
+    size_t parameter_count = weight_count + DATA_CLASSES;
+    if(parameter_count > SIZE_MAX / sizeof(double)) return 0;
+    double *velocity = calloc(parameter_count, sizeof(double));
+    if(velocity == NULL) return 0;
+    *state = (MomentumState){velocity, hidden_size, coefficient};
+    return 1;
+}
+
+void momentum_release(MomentumState *state)
+{
+    if(state == NULL) return;
+    free(state->storage);
+    *state = (MomentumState){0};
+}
+
+// 先验证所有拟写入的速度和参数，再提交四组更新。
+static int apply_momentum_update(
+    double *parameters[], double *gradients[], double *velocity[],
+    const int lengths[], double coefficient, double learning_rate)
+{
+    for(int group = 0; group < 4; group++)
+        for(int index = 0; index < lengths[group]; index++)
+        {
+            double next_velocity = coefficient * velocity[group][index] + gradients[group][index];
+            double next_parameter = parameters[group][index] - learning_rate * next_velocity;
+            if(!isfinite(next_velocity) || !isfinite(next_parameter))
+                return 0;
+        }
+
+    // v = beta * v + g；参数沿速度的反方向更新，随后清空当前样本的累计梯度。
+    for(int group = 0; group < 4; group++)
+    {
+        for(int index = 0; index < lengths[group]; index++)
+        {
+            velocity[group][index] = coefficient * velocity[group][index] + gradients[group][index];
+            parameters[group][index] -= learning_rate * velocity[group][index];
+        }
+        zero_gradients(gradients[group], lengths[group]);
+    }
+    return 1;
+}
+
+// 读取一遍 CSV，按 batch_size 个样本更新一次参数。
 static int train_epoch_impl(
     const char *data_path,
     double *weight_in, double *weight_mid,
@@ -138,7 +188,7 @@ static int train_epoch_impl(
     int size_in, int size_hid, int size_out,
     int batch_size, double learning_rate,
     double *mean_loss,
-    const unsigned char *selected, int row_count)
+    const unsigned char *selected, int row_count, MomentumState *momentum)
 {
     if(data_path == NULL || weight_in == NULL || weight_mid == NULL ||
             bias_hid == NULL || bias_out == NULL || mean_loss == NULL ||
@@ -154,6 +204,19 @@ static int train_epoch_impl(
     }
     size_t input_count = (size_t)size_in * (size_t)size_hid;
     size_t output_count = (size_t)size_hid * (size_t)size_out;
+    double *velocity[4] = {0};
+    if(momentum != NULL)
+    {
+        if(batch_size != 1 || momentum->storage == NULL || momentum->hidden_size != size_hid ||
+           !isfinite(momentum->coefficient) || momentum->coefficient <= 0.0 ||
+           momentum->coefficient >= 1.0)
+            return -1;
+        // 速度的四个视图共用调用者持有的内存，轮内只更新元素。
+        velocity[0] = momentum->storage;
+        velocity[1] = velocity[0] + input_count;
+        velocity[2] = velocity[1] + output_count;
+        velocity[3] = velocity[2] + size_hid;
+    }
     if(!finite_array(weight_in, (int)input_count) ||
        !finite_array(weight_mid, (int)output_count) ||
        !finite_array(bias_hid, size_hid) || !finite_array(bias_out, size_out)) return -1;
@@ -232,6 +295,14 @@ static int train_epoch_impl(
             double *parameters[4] = {weight_in, weight_mid, bias_hid, bias_out};
             double *gradients[4] = {buffers.batch_in, buffers.batch_mid, buffers.batch_bias_hid, buffers.batch_bias_out};
             int lengths[4] = {(int)input_count, (int)output_count, size_hid, size_out};
+            if(momentum != NULL)
+            {
+                if(!apply_momentum_update(parameters, gradients, velocity, lengths,
+                                          momentum->coefficient, learning_rate))
+                    break;
+                batch_count = 0;
+                continue;
+            }
             int valid_batch = 1;
             //参数更改之前，检查四个组
             for(int group = 0; group < 4; group++)
@@ -292,7 +363,7 @@ int train_epoch(
 {
     return train_epoch_impl(data_path, weight_in, weight_mid, bias_hid, bias_out,
                             size_in, size_hid, size_out, batch_size, learning_rate,
-                            mean_loss, NULL, 0);
+                            mean_loss, NULL, 0, NULL);
 }
 
 int train_epoch_selected(
@@ -306,7 +377,20 @@ int train_epoch_selected(
     if(selected == NULL || row_count <= 0) return -1;
     return train_epoch_impl(data_path, weight_in, weight_mid, bias_hid, bias_out,
                             size_in, size_hid, size_out, batch_size, learning_rate,
-                            mean_loss, selected, row_count);
+                            mean_loss, selected, row_count, NULL);
+}
+
+// 保留逐样本这一条件，使与基线的主要改动只有速度项。
+int train_epoch_with_momentum(
+    const char *data_path,
+    double *weight_in, double *weight_mid, double *bias_hid, double *bias_out,
+    int size_in, int size_hid, int size_out, double learning_rate, double *mean_loss,
+    const unsigned char *selected, int row_count, MomentumState *momentum)
+{
+    if(selected == NULL || row_count <= 0) return -1;
+    return train_epoch_impl(data_path, weight_in, weight_mid, bias_hid, bias_out,
+                            size_in, size_hid, size_out, 1, learning_rate, mean_loss,
+                            selected, row_count, momentum);
 }
 
 /* Read-only evaluation: no backward pass, gradients or parameter updates. */

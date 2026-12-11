@@ -63,6 +63,7 @@ static int valid_metadata(const ModelMetadata *meta)
            meta->best_epoch > 0 && meta->best_epoch <= meta->max_epochs &&
            meta->patience >= 0 && meta->patience <= 10000 && meta->seed == 42 &&
            meta->batch_size == 1 && meta->training_samples > 0 && meta->validation_samples > 0 &&
+           isfinite(meta->momentum) && meta->momentum >= 0.0 && meta->momentum < 1.0 &&
            isfinite(meta->learning_rate) && meta->learning_rate > 0.0 &&
            isfinite(meta->min_delta) && meta->min_delta >= 0.0 &&
            isfinite(meta->validation_loss) && meta->validation_loss >= 0.0;
@@ -191,7 +192,9 @@ int model_load(const char *path, ModelSnapshot *model, ModelMetadata *metadata)
     ModelSnapshot result = {0};
     ModelMetadata meta = {0};
     int input = 0, hidden = 0, output = 0, count = 0;
-    int valid = expect(fp, "MLP_MODEL") && expect(fp, "1") &&
+    int version = 0;
+    int valid = expect(fp, "MLP_MODEL") && read_integer(fp, &version) &&
+        (version == 1 || version == 2) &&
         expect(fp, "architecture") && read_integer(fp, &input) &&
         read_integer(fp, &hidden) && read_integer(fp, &output) &&
         input == DATA_PIXELS && output == DATA_CLASSES &&
@@ -199,7 +202,10 @@ int model_load(const char *path, ModelSnapshot *model, ModelMetadata *metadata)
         expect(fp, "activation") && expect(fp, "tanh") && expect(fp, "softmax") &&
         expect(fp, "preprocess") && expect(fp, "pixel_div_255") &&
         expect(fp, "loss") && expect(fp, "logits_lse_v1") &&
-        expect(fp, "optimizer") && expect(fp, "sgd") &&
+        expect(fp, "optimizer") &&
+        ((version == 1 && expect(fp, "sgd")) ||
+         (version == 2 && expect(fp, "momentum") &&
+          double_field(fp, "momentum", &meta.momentum) && meta.momentum > 0.0)) &&
         integer_field(fp, "seed", &meta.seed) &&
         integer_field(fp, "batch_size", &meta.batch_size) &&
         integer_field(fp, "max_epochs", &meta.max_epochs) &&
@@ -251,7 +257,7 @@ static int same_metadata(const ModelMetadata *a, const ModelMetadata *b)
         a->patience == b->patience && a->seed == b->seed && a->batch_size == b->batch_size &&
         a->training_samples == b->training_samples && a->validation_samples == b->validation_samples &&
         a->learning_rate == b->learning_rate && a->min_delta == b->min_delta &&
-        a->validation_loss == b->validation_loss;
+        a->validation_loss == b->validation_loss && a->momentum == b->momentum;
 }
 
 int model_save(const char *path, const ModelSnapshot *model, const ModelMetadata *meta)
@@ -262,13 +268,19 @@ int model_save(const char *path, const ModelSnapshot *model, const ModelMetadata
     if(length < 0 || (size_t)length >= sizeof(temporary)) return 0;
     FILE *fp = open_exclusive(temporary);
     if(fp == NULL) return 0;
+    // Preserve legacy version 1 formatting for ordinary SGD models.
+    int uses_momentum = meta->momentum > 0.0;
     int valid = fprintf(fp,
-        "MLP_MODEL 1\narchitecture %d %d %d\nactivation tanh softmax\n"
-        "preprocess pixel_div_255\nloss logits_lse_v1\noptimizer sgd\n"
+        "MLP_MODEL %d\narchitecture %d %d %d\nactivation tanh softmax\n"
+        "preprocess pixel_div_255\nloss logits_lse_v1\noptimizer %s\n",
+        uses_momentum ? 2 : 1, DATA_PIXELS, model->hidden, DATA_CLASSES,
+        uses_momentum ? "momentum" : "sgd") >= 0;
+    if(valid && uses_momentum) valid = fprintf(fp, "momentum %a\n", meta->momentum) >= 0;
+    valid = valid && fprintf(fp,
         "seed %d\nbatch_size %d\nmax_epochs %d\npatience %d\n"
         "learning_rate %a\nmin_delta %a\nbest_epoch %d\nvalidation_loss %a\n"
         "training_samples %d\nvalidation_samples %d\nparameters %zu\n",
-        DATA_PIXELS, model->hidden, DATA_CLASSES, meta->seed, meta->batch_size,
+        meta->seed, meta->batch_size,
         meta->max_epochs, meta->patience, meta->learning_rate, meta->min_delta,
         meta->best_epoch, meta->validation_loss, meta->training_samples,
         meta->validation_samples, parameter_count(model->hidden)) >= 0;
