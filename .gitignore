@@ -1,0 +1,9 @@
+/build/
+/models/
+/results/
+/report/
+/test-output/
+/dataset/train.csv
+/dataset/test.csv
+/dataset/label_map.csv
+__pycache__/
