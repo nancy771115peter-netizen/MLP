@@ -41,7 +41,9 @@ typedef struct {
 // 显示各个命令行选项的用法和默认值
 static void print_usage(const char *program)
 {
-    printf("Usage: %s [options]\n"
+    printf("Usage: %s [--tuned] [options]\n"
+           "  --tuned               Use validation-selected settings (must be first).\n"
+           "                        Later options override the preset. Defaults below are legacy.\n"
            "  --dataset PATH        Training CSV (default: dataset folder/train.csv)\n"
            "  --test-dataset PATH   Final test CSV (default: dataset folder/test.csv)\n"
            "  --hidden N            Hidden neurons, 1..%d (default: 32)\n"
@@ -412,14 +414,32 @@ int main(int argc, char **argv)
         print_usage(argv[0]);
         return fflush(stdout) == 0 && !ferror(stdout) ? 0 : 5;
     }
+    // 可选的调优配置只取决于验证集。保留不带此开关时的历史默认值。
+    int tuned = argc > 1 && strcmp(argv[1], "--tuned") == 0;
+    if(tuned)
+    {
+        config.hidden = 256;
+        config.epochs = 96;
+        config.learning_rate = 0.18;
+        config.patience = 0;
+        config.min_delta = 0.0;
+        config.seed = 43;
+        config.shuffle = 1;
+        config.xavier = 1;
+        config.augmentation = 1.0;
+        config.final_ratio = 0.05;
+        config.batch_size = 16;
+        --argc;
+        ++argv;
+    }
     // 用命令行中指定的值替换相应的默认值
-    if(!parse_options(argc, argv, &config))
+    if(!parse_options(argc, argv, &config) || (tuned && config.evaluate))
     {
         fprintf(stderr, "Use --help for the available options.\n");
         return 2;
     }
-    // 统计原训练集各类别的样本数，供分层抽样使用
     if(config.evaluate) return evaluate_file(&config);
+    // 统计原训练集各类别的样本数，供分层抽样使用
     int class_counts[DATA_CLASSES] = {0};
     int expected_samples = count_samples(config.data_path, class_counts);
     if(expected_samples < 0) return 2;
@@ -569,9 +589,9 @@ int main(int argc, char **argv)
                 .learning_rate = config.learning_rate, .min_delta = config.min_delta,
                 .validation_loss = validation_loss
             };
-            // 先将权重和偏置复制到内存中的备份，再连同训练记录一起写入文件
+            // 先备份到内存。调参和调优模式只在结束时落盘，原模式每次改善都写盘
             if(!model_snapshot_capture(&best_model, weight_in, weight_mid, bias_hid, bias_out) ||
-               (!config.validation_only && !model_save(model_path, &best_model, &metadata)))
+               (!config.validation_only && !tuned && !model_save(model_path, &best_model, &metadata)))
             {
                 fprintf(stderr, "Could not save best model after epoch %d. Run failed; "
                                 "any previous valid model file is retained.\n", epoch);
@@ -593,7 +613,7 @@ int main(int argc, char **argv)
     }
     /*——————————————测试最佳模型——————————————*/
     // 最后一轮的验证损失可能更高，测试前先恢复最佳轮次的权重和偏置
-    if(config.validation_only && !model_save(model_path, &best_model, &selected)) {
+    if((config.validation_only || tuned) && !model_save(model_path, &best_model, &selected)) {
         fprintf(stderr, "Cannot save validation checkpoint.\n");
         exit_code = 5;
         goto cleanup;
