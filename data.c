@@ -1,7 +1,12 @@
 /*本文件按行读取汉字样本，检查类别编号和像素值，再将像素值归一化。*/
 #include "data.h"
 #include <stdlib.h>
-#include <string.h>
+#ifdef _WIN32
+/* 每份 CSV 在本程序中仅由一个线程读取。 */
+#define next_byte _fgetc_nolock
+#else
+#define next_byte fgetc
+#endif
 // 以只读方式打开数据文件，失败时返回空指针
 FILE *open_data(const char *path)
 {
@@ -17,18 +22,20 @@ FILE *open_data(const char *path)
 // 按十进制读取一个整数，字段为空或数值超出允许范围时返回 -1
 static int parse_field(char **cursor, int max_value)
 {
-    // 跳过字段开头的空格和制表符，首个有效字符只能是正负号或数字
-    char *start = *cursor + strspn(*cursor, " \t");
-    if(*start != '+' && *start != '-' && (*start < '0' || *start > '9'))
-        return -1;
-    char *end;
-    long value = strtol(start, &end, 10);
-    // 单独一个正负号不能表示整数，此时转换结束的位置仍在起点
-    if(end == start || value < 0 || value > max_value)
-        return -1;
-    // 跳过数字后的空白，把分隔符或行尾留给调用者检查
-    *cursor = end + strspn(end, " \t");
-    return (int)value;
+    char *p = *cursor;
+    while(*p == ' ' || *p == '\t') ++p;
+    int negative = *p == '-';
+    if(negative || *p == '+') ++p;
+    if(*p < '0' || *p > '9') return -1;
+    int value = 0;
+    do {
+        // 每次乘 10 前 value 不超过 255，超出范围立即拒绝。
+        value = 10 * value + (*p++ - '0');
+        if(value > max_value) return -1;
+    } while(*p >= '0' && *p <= '9');
+    while(*p == ' ' || *p == '\t') ++p;
+    *cursor = p;
+    return negative && value ? -1 : value;
 }
 
 // 首列是类别编号，后面依次是 1024 个像素值
@@ -73,7 +80,7 @@ int read_sample(FILE *fp, int *label, double pixels[DATA_PIXELS])
         int ch;
         // 行内的空字符会截断字符串，过长的行也无法完整存入缓冲区
         // 遇到这两种情况仍读到行尾，让下次调用可以读取下一条样本
-        while((ch = fgetc(fp)) != EOF && ch != '\n')
+        while((ch = next_byte(fp)) != EOF && ch != '\n')
         {
             if(ch == '\0' || length == sizeof(line) - 1)
                 malformed = 1;

@@ -7,7 +7,7 @@
 // 为每项检查单独准备初始配置，避免前一次解析影响后一次
 static Config defaults(void)
 {
-    Config config = {"unused-train", "unused-test", 32, 10, 0.01, 5, 0.0001, "models"};
+    Config config = {"unused-train", "unused-test", 32, 10, 0.01, 5, 0.0001, "models", .final_ratio = 1.0};
     return config;
 }
 
