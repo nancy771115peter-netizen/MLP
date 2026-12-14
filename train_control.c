@@ -1,13 +1,17 @@
+/*本文件根据每轮的验证损失记录最佳轮次，并判断何时结束训练。*/
 #include "train_control.h"
 #include <math.h>
 #include <stddef.h>
 
+// 初始化训练轮数上限、允许等待的轮数和最小改善量
 int train_control_init(TrainControl *state, int max_epochs,
                        int patience, double min_delta)
 {
+    // 训练轮数上限必须为正，等待轮数和最小改善量可以为零
     if(state == NULL || max_epochs <= 0 || patience < 0 ||
        !isfinite(min_delta) || min_delta < 0.0)
         return 0;
+    // 已完成轮数、最佳轮次和连续未达标的轮数都从零开始
     TrainControl initial = {0};
     initial.max_epochs = max_epochs;
     initial.patience = patience;
@@ -16,9 +20,11 @@ int train_control_init(TrainControl *state, int max_epochs,
     return 1;
 }
 
+// 每轮验证结束后，判断是否保存当前模型以及是否继续训练
 int train_control_update(TrainControl *state, int epoch,
                          double validation_loss, TrainDecision *decision)
 {
+    // 检查验证损失和训练状态，只接受紧接上一轮的结果，防止重复计数
     if(state == NULL || decision == NULL || !isfinite(validation_loss) ||
        validation_loss < 0.0 || state->max_epochs <= 0 ||
        state->patience < 0 || !isfinite(state->min_delta) ||
@@ -27,32 +33,43 @@ int train_control_update(TrainControl *state, int epoch,
        state->reason != TRAIN_CONTINUE || epoch != state->epochs_completed + 1)
         return 0;
 
+    // 先在副本上计算本轮结果，最后一起写回训练状态和判断结果
     TrainControl next = *state;
     TrainDecision result = {0, TRAIN_CONTINUE};
+    // 首轮直接记为最佳，以后只要验证损失更小就标记为新的最佳轮次
     result.new_best = next.best_epoch == 0 || validation_loss < next.best_loss;
+    // 首轮用当前损失作参考，以后只有降幅超过最小改善量才重新计数
     if(next.best_epoch == 0 || next.reference_loss - validation_loss > next.min_delta)
     {
+        // 更新参考损失，下一轮从这个值开始比较
         next.reference_loss = validation_loss;
         next.bad_epochs = 0;
     }
     else
+        // 保留原来的参考损失，让后续几轮的小幅下降可以累积
         next.bad_epochs++;
+    // 即使降幅还不够重置计数，只要损失创下新低，也要记录这轮模型
     if(result.new_best)
     {
         next.best_epoch = epoch;
         next.best_loss = validation_loss;
     }
+    // 记录本轮已经完成，下一次只接受下一轮的验证结果
     next.epochs_completed = epoch;
+    // 等待轮数设为零时关闭提前停止，仍按最大轮数结束训练
     if(next.patience > 0 && next.bad_epochs >= next.patience)
         next.reason = TRAIN_STOP_PATIENCE;
+    // 两种停止条件同时满足时，优先记录提前停止的原因
     else if(epoch == next.max_epochs)
         next.reason = TRAIN_STOP_MAX_EPOCHS;
+    // 把本轮的停止原因和是否需要保存模型一起返回
     result.reason = next.reason;
     *state = next;
     *decision = result;
     return 1;
 }
 
+// 把停止原因转换成训练日志使用的字符串
 const char *train_stop_reason_name(TrainStopReason reason)
 {
     switch(reason)
