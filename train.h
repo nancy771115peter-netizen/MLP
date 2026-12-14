@@ -1,13 +1,13 @@
+/*本文件声明单轮训练和模型评估函数，输入层有 1024 个像素，输出层对应 40 类汉字。*/
 #ifndef TRAIN_H
 #define TRAIN_H
 
-// 训练一轮，每 batch_size 个样本按平均梯度更新一次参数。
-// batch_size == 1 时为逐样本 SGD；返回样本数，失败返回 -1。
-// 成功时 mean_loss 为各样本在所属批次更新前的交叉熵均值，不是轮末评估。
-// 空文件返回 0 且 mean_loss=0；调用者必须拒绝将空数据当作成功训练。
-// 失败返回 -1 时不写 mean_loss，调用者不得使用旧值或继续使用部分更新模型。
-// 当前 CSV 格式要求 size_in == DATA_PIXELS，size_out == DATA_CLASSES。
-// 失败前已经完成的批次更新不会撤销。
+/*——————————————模型训练——————————————*/
+// 按文件顺序训练一轮，批量大小为 1 时每读入一个样本就更新一次参数
+// 每批按实际样本数求平均梯度，最后一批不足指定数量时也要更新
+// 返回参加训练的样本数，每个样本的损失在本批更新前计算，再对所有样本求平均
+// 没有样本时返回 0，平均损失置零，调用者应停止训练
+// 出错时返回 -1，不写入平均损失，已经更新的参数不会恢复，不能继续使用该模型
 int train_epoch(
     const char *data_path,
     double *weight_in, double *weight_mid,
@@ -16,9 +16,8 @@ int train_epoch(
     int batch_size, double learning_rate,
     double *mean_loss);
 
-/* selected has row_count entries matching CSV sample order: 1=train, 0=skip.
- * The file must still contain exactly row_count valid samples.
- * Other success/failure rules are the same as train_epoch. */
+// 只用选中的样本训练一轮，必须按文件中的样本顺序提供标记，1 表示训练，0 表示跳过
+// 样本总数包括跳过的样本，必须与文件中的实际样本数相同，返回值与整轮训练相同
 int train_epoch_selected(
     const char *data_path,
     double *weight_in, double *weight_mid,
@@ -27,10 +26,11 @@ int train_epoch_selected(
     int batch_size, double learning_rate, double *mean_loss,
     const unsigned char *selected, int row_count);
 
-/* Forward-only evaluation with a frozen model. selected==NULL evaluates all
- * rows; otherwise 1=evaluate, 0=skip. Returns evaluated count, or -1 on error
- * (including an empty selection). Outputs are written only on success.
- * accuracy is the fraction correct in [0,1]. The model is never updated. */
+/*——————————————模型评估——————————————*/
+// 评估时只做前向传播，保持权重和偏置不变，传入的样本总数应与文件一致
+// 样本标记为空指针时评估全部样本，否则按顺序读取标记，1 表示评估，0 表示跳过
+// 成功时返回实际评估的样本数，分别写入平均交叉熵和准确率，准确率为正确样本所占的比例
+// 没有选中样本或评估出错时返回 -1，两个结果都不写入
 int evaluate_dataset(
     const char *data_path,
     double *weight_in, double *weight_mid,
@@ -39,4 +39,4 @@ int evaluate_dataset(
     const unsigned char *selected, int row_count,
     double *mean_loss, double *accuracy);
 
-#endif // TRAIN_H
+#endif
