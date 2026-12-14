@@ -73,7 +73,7 @@ static int valid_metadata(const ModelMetadata *meta)
 {
     return meta != NULL && meta->max_epochs > 0 && meta->max_epochs <= 10000 &&
            meta->best_epoch > 0 && meta->best_epoch <= meta->max_epochs &&
-           meta->patience >= 0 && meta->patience <= 10000 && meta->seed == 42 &&
+           meta->patience >= 0 && meta->patience <= 10000 && meta->seed > 0 &&
            meta->batch_size == 1 && meta->training_samples > 0 && meta->validation_samples > 0 &&
            isfinite(meta->learning_rate) && meta->learning_rate > 0.0 &&
            isfinite(meta->min_delta) && meta->min_delta >= 0.0 &&
