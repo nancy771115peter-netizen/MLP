@@ -1,109 +1,86 @@
-/* 将缓存版与直接反向传播的结果逐项比较。夹具包含零像素、隔开的验证行和不满末批。 */
+/*用可手算的样本检查图像变换、尾批和动量，不再复制一份训练算法。*/
 #include "../pixel.h"
-#include "../mlp.h"
 #include "../train.h"
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#define FIXTURE "build/course_sgd/pixels.csv"
-enum { H = 7, P = DATA_PIXELS, K = DATA_CLASSES, N = 8 };
-typedef struct {
-    double w1[P*H], w2[H*K], b1[H], b2[K];
-} Params;
 
-static void near(const double *a, const double *b, int n)
+// 相同种子应产生相同结果。零强度时连图像的四条边也应原样保留
+static void check_transform(void)
 {
-    for(int j = 0; j < n; j++) assert(fabs(a[j]-b[j]) < 1.e-12);
+    double src[DATA_PIXELS], a[DATA_PIXELS], b[DATA_PIXELS];
+    for(int p = 0; p < DATA_PIXELS; p++) src[p] = (p % 256) / 255.0;
+    uint32_t first = 11, second = 11;
+    transform_image(src, a, 1.3, &first);
+    transform_image(src, b, 1.3, &second);
+    assert(!memcmp(a, b, sizeof(a)) && memcmp(src, a, sizeof(a)));
+    for(int p = 0; p < DATA_PIXELS; p++) assert(a[p] >= 0 && a[p] <= 1.0);
+    transform_image(src, b, 0.0, &first);
+    assert(!memcmp(src, b, sizeof(src)));
 }
 
-/* 直接按 g = dL/dW、v = beta*v + g、W -= rate*v 计算参考值。 */
-static void reference(Params *m, Params *v, double beta, int batch,
-                      unsigned char *selected, double rate, double *loss)
+static void check_batch(void)
 {
-    Params sum = {0}, g;
-    double *p[] = {m->w1, m->w2, m->b1, m->b2};
-    double *vel[] = {v->w1, v->w2, v->b1, v->b2};
-    double *grad[] = {g.w1, g.w2, g.b1, g.b2};
-    double *acc[] = {sum.w1, sum.w2, sum.b1, sum.b2};
-    int sizes[] = {P*H, H*K, H, K};
-    double x[P], z[H], a[H], logits[K], out[K], d[K], dh[H];
-    FILE *fp = open_data(FIXTURE);
-    assert(fp);
-    int used = 0, count = 0;
-    *loss = 0;
-    for(int i = 0; i < N; i++) {
-        int target;
-        assert(read_sample(fp, &target, x) == DATA_OK);
-        if(!selected[i]) continue;
-        forward_pass(x,P,z,a,H,logits,out,K,m->w1,m->w2,m->b1,m->b2);
-        *loss += loss_from_logits(logits,K,target);
-        double labels[K] = {0};
-        labels[target] = 1;
-        backpropagate(labels,out,x,a,m->w2,d,dh,g.w2,g.w1,g.b1,g.b2,K,H,P);
-        used++;
-        count++;
-        for(int t = 0; t < 4; t++)
-            for(int j = 0; j < sizes[t]; j++) acc[t][j] += grad[t][j];
-        if(used == batch || count == 5) {
-            for(int t = 0; t < 4; t++)
-                for(int j = 0; j < sizes[t]; j++) {
-                    vel[t][j] = beta * vel[t][j] + acc[t][j] / used;
-                    p[t][j] -= rate * vel[t][j];
-                    acc[t][j] = 0;
-                }
-            used = 0;
-        }
-    }
-    close_data(fp);
-    *loss /= count;
+    Network net = {0};
+    Trainer t = {0};
+    Sample rows[3] = {{.label = 0}, {.label = 1}, {.label = 0}};
+    Dataset data = {rows, 3};
+    int order[] = {0, 2};
+    DataSplit split = {.training = order, .n_train = 2};
+    assert(network_create(&net, DATA_PIXELS, 1, DATA_CLASSES));
+    assert(!trainer_init(&t, &net, 4, 0.8, 42));
+    assert(trainer_init(&t, &net, 4, 0.0, 42));
+
+    // 两个训练样本都为第 0 类。初始预测为均匀分布，未满的批次应除以 2
+    double loss = -1.0;
+    assert(train_epoch(&t, &data, &split, 0, 0, NAN, &loss) == -1 && loss == -1.0);
+    assert(train_epoch(&t, &data, &split, 0, 0, 0.1, &loss) == 2);
+    assert(fabs(loss - log(DATA_CLASSES)) < 1e-12);
+    assert(fabs(net.bias_out[0] - 0.1 * (1.0 - 1.0 / DATA_CLASSES)) < 1e-12);
+    assert(fabs(net.bias_out[1] + 0.1 / DATA_CLASSES) < 1e-12);
+    assert(t.pending == 0);
+    for(size_t i = 0; i < parameter_count(&t.state); i++) assert(t.state.storage[i] == 0.0);
+
+    // 开启增强和洗牌后，验证样本以及缓存的全部原图仍应保持不变
+    rows[0].pixels[502] = 1.0;
+    Sample copy[3];
+    memcpy(copy, rows, sizeof(rows));
+    assert(train_epoch(&t, &data, &split, 1, 1, 0.01, &loss) == 2);
+    assert(!memcmp(copy, rows, sizeof(rows)));
+    trainer_release(&t);
+    network_release(&net);
 }
 
-static void compare(int batch, double beta)
+// 第一轮留下的速度，在下一轮遇到零像素时仍应衰减并参与更新
+static void check_momentum(void)
 {
-    unsigned char tr[N] = {1,0,1,1,0,1,1,0}, va[N] = {0,1,0,0,1,0,0,1};
-    Params m = {0}, ref, v = {0};
-    srand(111);
-    init_weight(m.w1,P*H);
-    init_weight(m.w2,H*K);
-    ref = m;
-    PixelRun r = {0};
-    assert(pixel_open(&r,FIXTURE,tr,N,H,batch,beta,101,m.w1));
-    for(int epoch = 0; epoch < 3; epoch++) {
-        double rate = 0.01/(epoch+1), l, ref_l, acc, ref_a;
-        reference(&ref,&v,beta,batch,tr,rate,&ref_l);
-        assert(pixel_epoch(&r,m.w1,m.w2,m.b1,m.b2,0,0,rate,&l) == 5);
-        near(&ref_l,&l,1);
-        near(ref.w1,m.w1,P*H);
-        near(ref.w2,m.w2,H*K);
-        near(ref.b1,m.b1,H);
-        near(ref.b2,m.b2,K);
-        assert(evaluate_dataset(FIXTURE,m.w1,m.w2,m.b1,m.b2,P,H,K,va,N,&ref_l,&ref_a)==3);
-        assert(pixel_validate(&r,m.w2,m.b1,m.b2,&l,&acc)==3);
-        near(&ref_l,&l,1);
-        assert(acc == ref_a);
-    }
-    assert(pixel_epoch(&r,m.w1,m.w2,m.b1,m.b2,0,0,NAN,&(double){0}) < 0);
-    /* 变换不得污染任何一张缓存图像。 */
-    double copy[N*P];
-    memcpy(copy,r.images,sizeof(copy));
-    assert(pixel_epoch(&r,m.w1,m.w2,m.b1,m.b2,1,1,0.01,&(double){0})==5);
-    assert(memcmp(copy,r.images,sizeof(copy)) == 0);
-    pixel_close(&r);
+    Network net = {0};
+    Trainer t = {0};
+    assert(network_create(&net, DATA_PIXELS, 1, DATA_CLASSES));
+    assert(trainer_init(&t, &net, 1, 0.8, 42));
+    Sample row = {.label = 0};
+    Dataset data = {&row, 1};
+    int index = 0;
+    DataSplit split = {.training = &index, .n_train = 1};
+    net.weight_mid[0] = 1.0;
+    row.pixels[7] = 1.0;
+    double loss;
+    assert(train_epoch(&t, &data, &split, 0, 0, 0.1, &loss) == 1);
+    double previous = net.weight_in[7];
+    assert(previous > 0.0);
+    row.pixels[7] = 0.0;
+    assert(train_epoch(&t, &data, &split, 0, 0, 0.1, &loss) == 1);
+    assert(fabs(net.weight_in[7] - 1.8 * previous) < 1e-12);
+    trainer_release(&t);
+    network_release(&net);
 }
 
 int main(void)
 {
-    FILE *fp = fopen(FIXTURE,"wb");
-    assert(fp);
-    for(int i = 0; i < N; i++) {
-        assert(fprintf(fp,"%d",i) > 0);
-        for(int j = 0; j < P; j++) assert(fprintf(fp,",%d", (j+i)%3 ? 0 : (i+j)%256)>0);
-        assert(fputc('\n',fp)!=EOF);
-    }
-    assert(fclose(fp)==0);
-    compare(1,0); compare(3,0); compare(8,0); compare(1,0.7);
-    puts("pixel: matched dense reference over 3 epochs, including tails, velocity and validation");
+    check_transform();
+    check_batch();
+    check_momentum();
+    puts("PASS: image transforms, training isolation, partial batch and momentum");
     return 0;
 }

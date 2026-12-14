@@ -1,42 +1,41 @@
-/*本文件声明单轮训练和模型评估函数，每条样本输入 1024 个像素值，输出层对应 40 类汉字。*/
+/*本文件声明训练状态、逐样本更新、单轮训练和统一的模型评估接口。*/
 #ifndef TRAIN_H
 #define TRAIN_H
 
-/*——————————————模型训练——————————————*/
-// 按文件顺序训练一轮，批量大小为 1 时每读入一个样本就更新一次参数
-// 每批的梯度之和除以实际参与训练的样本数，最后一批未满时也要更新参数
-// 返回实际训练的样本数，平均损失按样本计算，每个样本使用本批更新前的参数
-// 没有样本时返回 0，平均损失置零，调用者应停止训练
-// 出错时返回 -1，不写入平均损失，已经更新的参数不会恢复，不能继续使用该模型
-int train_epoch(
-    const char *data_path,
-    double *weight_in, double *weight_mid,
-    double *bias_hid, double *bias_out,
-    int size_in, int size_hid, int size_out,
-    int batch_size, double learning_rate,
-    double *mean_loss);
+#include "data.h"
+#include "mlp.h"
 
-// 只用选中的样本训练一轮，必须按文件中的样本顺序提供标记，1 表示训练，0 表示跳过
-// 标记数必须与文件中的样本总数相同，包括跳过的样本，成功时只返回参与训练的样本数，失败返回 -1
-int train_epoch_selected(
-    const char *data_path,
-    double *weight_in, double *weight_mid,
-    double *bias_hid, double *bias_out,
-    int size_in, int size_hid, int size_out,
-    int batch_size, double learning_rate, double *mean_loss,
-    const unsigned char *selected, int row_count);
+typedef struct
+{
+    Network *net;                // 借用调用者的网络，训练直接修改其中的参数
+    Network state;               // 小批量法存梯度和，动量法存速度，普通 SGD 无须分配
+    int batch_size, pending;     // 批量上限以及当前已累计的样本数
+    double momentum;             // 动量系数，取值在 [0, 1) 内
+    double *scratch;             // 依次存放隐藏层激活值、隐藏层误差和输出层概率或误差
+    uint32_t order_rng, image_rng;  // 两组独立的随机数状态分别用于洗牌和图像变换
+} Trainer;
 
-/*——————————————模型评估——————————————*/
-// 评估时只做前向传播，保持权重和偏置不变，传入的样本总数应与文件一致
-// 样本标记为空指针时评估全部样本，否则按顺序读取标记，1 表示评估，0 表示跳过
-// 成功时返回实际评估的样本数，平均交叉熵和准确率须分别存放，准确率用 0 到 1 之间的比例表示
-// 没有选中样本或评估出错时返回 -1，两个结果都不写入
-int evaluate_dataset(
-    const char *data_path,
-    double *weight_in, double *weight_mid,
-    double *bias_hid, double *bias_out,
-    int size_in, int size_hid, int size_out,
-    const unsigned char *selected, int row_count,
-    double *mean_loss, double *accuracy);
+/*——————————————训练和参数更新——————————————*/
+// 调用前将 Trainer 置零。batch_size 大于 1 时使用小批量法，此时 momentum 必须为零
+// 成功返回 1，失败返回 0。训练结束后释放临时数组和优化器状态，网络由调用者释放
+int trainer_init(Trainer *trainer, Network *net, int batch_size, double momentum, int seed);
+void trainer_release(Trainer *trainer);
+
+// 完成一个样本的前向和反向传播，返回更新前的交叉熵，出错返回 NAN
+// 逐样本法立即更新参数，小批量法累加梯度，达到批量上限时更新
+double train_step(Trainer *trainer, const double *x, int target, double rate);
+
+// 遍历训练下标，最后一批未满也按实际样本数更新。shuffle 非零时先打乱训练下标
+// augmentation 取 0 到 2，零表示不增强。rate 为本轮学习率，loss 接收平均交叉熵
+// 成功返回训练样本数，出错返回 -1。已执行的更新不会撤销，应停止本次训练
+int train_epoch(Trainer *trainer, const Dataset *data, DataSplit *split,
+                int shuffle, double augmentation, double rate, double *loss);
+
+/*——————————————冻结参数后评估——————————————*/
+// indices 给出 count 个验证样本的下标。传入 NULL 时要求 count 等于数据集大小，评估全部样本
+// 只使用缓存原图，不洗牌、不增强、不改参数。成功返回评估样本数，准确率在 0 到 1 之间
+// 出错返回 -1，不改写平均损失和准确率
+int evaluate_dataset(const Network *net, const Dataset *data, const int *indices,
+                     int count, double *loss, double *accuracy);
 
 #endif

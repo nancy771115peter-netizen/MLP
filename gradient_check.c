@@ -1,37 +1,32 @@
-/*本文件用中心差分逐项校验反向传播得到的权重梯度和偏置梯度。*/
-#include "mlp.h"
+/*本文件用中心差分检查正式训练流程对两层权重和偏置算出的解析梯度。*/
+#include "train.h"
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
-// 用小网络遍历全部 27 个参数，三条样本共校验 81 次
+// 每条样本检查 4*3 + 3*3 + 3 + 3 = 27 个参数，三个类别、三个步长共 243 项
 enum { INPUT_COUNT = 4, HIDDEN_COUNT = 3, CLASS_COUNT = 3 };
 
-typedef struct {
-    double weight_in[HIDDEN_COUNT * INPUT_COUNT];
-    double weight_mid[CLASS_COUNT * HIDDEN_COUNT];
-    double bias_hidden[HIDDEN_COUNT];
-    double bias_out[CLASS_COUNT];
-} Network;
-
-// 参数发生微小变化后重新做前向传播，只计算真实类别的交叉熵
-static double evaluate_loss(Network *network, double *pixels, int target)
+// 数值梯度只用与训练、评估完全相同的前向传播，不调用参数更新
+static double evaluate_loss(const Network *net, const double *pixels, int target)
 {
-    double hidden[HIDDEN_COUNT], activation[HIDDEN_COUNT];
-    double logits[CLASS_COUNT], probabilities[CLASS_COUNT];
-    forward_pass(pixels, INPUT_COUNT, hidden, activation, HIDDEN_COUNT,
-                 logits, probabilities, CLASS_COUNT, network->weight_in,
-                 network->weight_mid, network->bias_hidden, network->bias_out);
-    return loss_from_logits(logits, CLASS_COUNT, target);
+    double a[HIDDEN_COUNT], out[CLASS_COUNT];
+    return forward_pass(net, pixels, target, a, out);
 }
 
 int main(void)
 {
-    // 固定权重和偏置，输入同时取正值和负值，使每次校验都能重复
-    Network network = {
-        {0.13, -0.21, 0.08, 0.03, -0.14, 0.11, -0.17, 0.19, 0.07, -0.05, 0.22, -0.16},
-        {0.20, -0.18, 0.16, -0.11, 0.28, -0.19, 0.03, 0.12, -0.07},
-        {0.02, -0.03, 0.05}, {0.06, -0.02, 0.04}
+    // 沿用原校验样本和连接权重。第一层在内存中按输入节点排列
+    const double initial[] = {
+        0.13, -0.14, 0.07, -0.21, 0.11, -0.05, 0.08, -0.17, 0.22, 0.03, 0.19, -0.16,
+        0.20, -0.18, 0.16, -0.11, 0.28, -0.19, 0.03, 0.12, -0.07,
+        0.02, -0.03, 0.05, 0.06, -0.02, 0.04
     };
+    _Static_assert(ARRAY_SIZE(initial) == (INPUT_COUNT + CLASS_COUNT + 1) * HIDDEN_COUNT + CLASS_COUNT,
+                   "one initial value per parameter");
+    Network network = {0};
+    if(!network_create(&network, INPUT_COUNT, HIDDEN_COUNT, CLASS_COUNT)) return 1;
+    memcpy(network.storage, initial, sizeof(initial));
     // 每个类别各取一条样本，样本下标就是对应的真实类别编号
     double cases[CLASS_COUNT][INPUT_COUNT] = {
         {0.2, -0.5, 0.7, 0.9}, {-0.8, 0.3, 0.6, -0.1}, {0.4, 0.1, -0.3, -0.6}
@@ -47,26 +42,23 @@ int main(void)
         for(int target = 0; target < CLASS_COUNT; target++)
         {
             double *pixels = cases[target];
-            double hidden[HIDDEN_COUNT], activation[HIDDEN_COUNT], delta_hidden[HIDDEN_COUNT];
-            double logits[CLASS_COUNT], probabilities[CLASS_COUNT], delta_out[CLASS_COUNT];
-            double labels[CLASS_COUNT] = {0};
-            Network gradients;
-            labels[target] = 1.0;
-
-            // 在原参数下做一次前向传播和反向传播，得到本条样本的全部解析梯度
-            forward_pass(pixels, INPUT_COUNT, hidden, activation, HIDDEN_COUNT,
-                         logits, probabilities, CLASS_COUNT, network.weight_in,
-                         network.weight_mid, network.bias_hidden, network.bias_out);
-            backpropagate(labels, probabilities, pixels, activation, network.weight_mid,
-                          delta_out, delta_hidden, gradients.weight_mid, gradients.weight_in,
-                          gradients.bias_hidden, gradients.bias_out, CLASS_COUNT,
-                          HIDDEN_COUNT, INPUT_COUNT);
+            // 批量设为 2，只送入一条样本。此时正式训练函数已累加完整梯度，还没有改动权重
+            // 每条样本重新初始化状态，保证读到的是当前样本的梯度
+            Trainer trainer = {0};
+            if(!trainer_init(&trainer, &network, 2, 0.0, 42) ||
+               !isfinite(train_step(&trainer, pixels, target, 1.0)) || trainer.pending != 1)
+            {
+                trainer_release(&trainer);
+                network_release(&network);
+                return 1;
+            }
+            const Network *gradients = &trainer.state;
             // 参数和解析梯度按相同顺序排列，使同一组的相同下标对应同一个参数
             double *parameters[] = {
-                network.weight_in, network.weight_mid, network.bias_hidden, network.bias_out
+                network.weight_in, network.weight_mid, network.bias_hid, network.bias_out
             };
-            double *analytical[] = {
-                gradients.weight_in, gradients.weight_mid, gradients.bias_hidden, gradients.bias_out
+            const double *analytical[] = {
+                gradients->weight_in, gradients->weight_mid, gradients->bias_hid, gradients->bias_out
             };
             const char *group_names[] = {"W1", "W2", "b1", "b2"};
             int lengths[] = {HIDDEN_COUNT * INPUT_COUNT, CLASS_COUNT * HIDDEN_COUNT,
@@ -100,9 +92,11 @@ int main(void)
                     if(!passed) failures++;
                 }
             }
+            trainer_release(&trainer);
         }
-        // 将统计结果单独写入标准错误流，方便把逐项数据直接保存为表格
     }
+    network_release(&network);
+    // 统计写到标准错误流，标准输出可直接重定向为 CSV
     fprintf(stderr, "%d gradients checked, %d failures.\n", checked, failures);
     return failures != 0 || fflush(stdout) != 0 || ferror(stdout);
 }

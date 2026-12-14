@@ -1,5 +1,6 @@
 /*用人工构造的参数检查模型备份、恢复和文件读写，不需要训练网络。*/
 #include "../model_io.h"
+#include "../data.h"
 #include <assert.h>
 #include <float.h>
 #include <math.h>
@@ -10,17 +11,11 @@
 #include <windows.h>
 #endif
 
-// 每个隐藏层神经元有 1024 个输入权重、40 个输出权重和一个偏置，另有 40 个输出层偏置
-static size_t count(const ModelSnapshot *m)
-{
-    return (size_t)1065 * (size_t)m->hidden + 40;
-}
-
 // 逐字节比较模型参数，连正零和负零的区别也能检查出来
-static void equal(const ModelSnapshot *a, const ModelSnapshot *b)
+static void equal(const Network *a, const Network *b)
 {
     assert(a->hidden == b->hidden);
-    assert(memcmp(a->storage, b->storage, count(a) * sizeof(double)) == 0);
+    assert(memcmp(a->storage, b->storage, parameter_count(a) * sizeof(double)) == 0);
 }
 
 // 按原始字节读入整个文件，末尾另加字符串结束符，方便查找和替换字段
@@ -47,7 +42,7 @@ static void write_all(const char *path, const void *data, size_t size)
 // 读取损坏的文件应当失败，模型仍为空，训练记录也应保持原样
 static void rejects(const char *path)
 {
-    ModelSnapshot out = {0};
+    Network out = {0};
     ModelMetadata meta = {.best_epoch = 999};
     unsigned char before[sizeof(meta)];
     memcpy(before, &meta, sizeof(meta));
@@ -76,14 +71,15 @@ static void variant(const char *bad, const char *original, const char *old, cons
 
 int main(void)
 {
-    ModelSnapshot source = {0}, backup = {0}, restored = {0}, loaded = {0};
+    Network source = {0}, backup = {0}, restored = {0}, loaded = {0};
     // 检查隐藏层大小的边界，并阻止对已有内存的模型重复申请空间
-    assert(!model_snapshot_create(&source, 0));
-    assert(!model_snapshot_create(&source, MODEL_MAX_HIDDEN + 1));
-    assert(model_snapshot_create(&source, 2));
-    assert(!model_snapshot_create(&source, 2));
-    assert(model_snapshot_create(&backup, 2) && model_snapshot_create(&restored, 2));
-    for(size_t i = 0; i < count(&source); i++) source.storage[i] = (double)i / 16.0 - 50.0;
+    assert(!network_create(&source, DATA_PIXELS, 0, DATA_CLASSES));
+    assert(!network_create(&source, DATA_PIXELS, MODEL_MAX_HIDDEN + 1, DATA_CLASSES));
+    assert(network_create(&source, DATA_PIXELS, 2, DATA_CLASSES));
+    assert(!network_create(&source, DATA_PIXELS, 2, DATA_CLASSES));
+    assert(network_create(&backup, DATA_PIXELS, 2, DATA_CLASSES));
+    assert(network_create(&restored, DATA_PIXELS, 2, DATA_CLASSES));
+    for(size_t i = 0; i < parameter_count(&source); i++) source.storage[i] = (double)i / 16.0 - 50.0;
     // 加入负零、极小非零数和最大有限值，检查保存和读取能否保留这些特殊值
     source.storage[0] = -0.0;
     source.storage[1] = DBL_TRUE_MIN;
@@ -91,21 +87,17 @@ int main(void)
     source.storage[3] = DBL_MIN;
     source.storage[4] = DBL_MAX;
     source.storage[5] = -DBL_MAX;
-    assert(model_snapshot_capture(&backup, source.weight_in, source.weight_mid,
-                                   source.bias_hid, source.bias_out));
+    assert(network_copy(&backup, &source));
     // 修改原数组后备份应保持不变，再用备份恢复到另一个模型中
     source.weight_in[6] = 123.0;
     assert(backup.weight_in[6] != source.weight_in[6]);
-    assert(model_snapshot_restore(&backup, restored.weight_in, restored.weight_mid,
-                                   restored.bias_hid, restored.bias_out));
+    assert(network_copy(&restored, &backup));
     equal(&backup, &restored);
     // 故意破坏最后一个偏置，检查备份或恢复失败时是否改动了其他参数
     source.bias_out[39] = NAN;
-    assert(!model_snapshot_capture(&backup, source.weight_in, source.weight_mid,
-                                    source.bias_hid, source.bias_out));
+    assert(!network_copy(&backup, &source));
     equal(&backup, &restored);
-    assert(!model_snapshot_restore(&source, restored.weight_in, restored.weight_mid,
-                                    restored.bias_hid, restored.bias_out));
+    assert(!network_copy(&restored, &source));
     equal(&backup, &restored);
     source.bias_out[39] = 0.0;
 
@@ -125,7 +117,7 @@ int main(void)
     equal(&backup, &loaded);
     assert(meta.best_epoch == 2 && meta.validation_loss == 0.875 && meta.seed == 42);
     assert(!model_load(path, &loaded, &meta));
-    model_snapshot_release(&loaded);
+    network_release(&loaded);
 
     size_t original_size;
     char *original = read_all(path, &original_size);
@@ -160,6 +152,8 @@ int main(void)
     char first_token[128];
     memcpy(first_token, first, (size_t)(end - first));
     first_token[end - first] = '\0';
+    // 文件第二个数对应第一个隐藏节点的第二个像素，即转置存储的下标 2
+    assert(strtod(end + 1, NULL) == backup.weight_in[2]);
     // 检查非数值、无穷大、溢出和下溢为零的浮点数字段
     variant(bad, original, first_token, "nan");
     variant(bad, original, first_token, "inf");
@@ -208,16 +202,29 @@ int main(void)
     assert(model_load(path, &loaded, &meta));
     equal(&source, &loaded);
     assert(meta.best_epoch == 3);
-    model_snapshot_release(&loaded);
+    network_release(&loaded);
+    // 同一套读写函数还应兼容小批量 SGD 的第一版文件和记录动量的第二版文件
+    meta.batch_size = 16;
+    assert(model_save(path, &source, &meta) && model_load(path, &loaded, &meta));
+    assert(meta.batch_size == 16 && meta.momentum == 0);
+    equal(&source, &loaded);
+    network_release(&loaded);
+    meta.momentum = 0.8;
+    assert(!model_save(path, &source, &meta));
+    meta.batch_size = 1;
+    assert(model_save(path, &source, &meta) && model_load(path, &loaded, &meta));
+    assert(meta.momentum == 0.8);
+    equal(&source, &loaded);
+    network_release(&loaded);
     assert(!model_load(NULL, &loaded, &meta));
     meta.validation_loss = NAN;
     assert(!model_save(path, &source, &meta));
     free(original);
-    model_snapshot_release(&source);
-    model_snapshot_release(&backup);
-    model_snapshot_release(&restored);
+    network_release(&source);
+    network_release(&backup);
+    network_release(&restored);
     // 对已经释放的模型再次调用释放函数，检查是否会重复释放同一块内存
-    model_snapshot_release(&restored);
+    network_release(&restored);
     puts("model_io: deep copy, exact roundtrip, corruption and file-preservation checks passed (no training)");
     return 0;
 }

@@ -24,6 +24,9 @@ typedef struct {
     TrainStopReason reason;                           // 是否继续训练及停止原因
 } TrainDecision;
 
+// epoch 从 1 开始，最后一轮学习率为初始值的 final_ratio 倍，比例为 1 时不衰减
+double learning_rate_at(double initial, double final_ratio, int epoch, int epochs);
+
 // 设置最大训练轮数、等待轮数和最小改善量，等待轮数为 0 时关闭提前停止
 // 初始化和更新成功时返回 1，参数有误时返回 0，保留原来的状态和输出
 int train_control_init(TrainControl *state, int max_epochs,
