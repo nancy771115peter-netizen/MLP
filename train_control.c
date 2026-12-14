@@ -3,7 +3,7 @@
 #include <math.h>
 #include <stddef.h>
 
-// 初始化训练轮数上限、允许等待的轮数和最小改善量
+// 初始化训练轮数上限、允许连续未达标的轮数和最小改善量
 int train_control_init(TrainControl *state, int max_epochs,
                        int patience, double min_delta)
 {
@@ -38,7 +38,7 @@ int train_control_update(TrainControl *state, int epoch,
     TrainDecision result = {0, TRAIN_CONTINUE};
     // 首轮直接记为最佳，以后只要验证损失更小就标记为新的最佳轮次
     result.new_best = next.best_epoch == 0 || validation_loss < next.best_loss;
-    // 首轮用当前损失作参考，以后只有降幅超过最小改善量才重新计数
+    // 首轮确立参考损失，以后只有参考损失减去本轮损失大于最小改善量时才清零
     if(next.best_epoch == 0 || next.reference_loss - validation_loss > next.min_delta)
     {
         // 更新参考损失，下一轮从这个值开始比较
@@ -46,7 +46,7 @@ int train_control_update(TrainControl *state, int epoch,
         next.bad_epochs = 0;
     }
     else
-        // 保留原来的参考损失，让后续几轮的小幅下降可以累积
+        // 保持参考损失不变，让多轮的小幅下降可以累积，降幅恰好等于阈值也记为未达标
         next.bad_epochs++;
     // 即使降幅还不够重置计数，只要损失创下新低，也要记录这轮模型
     if(result.new_best)
@@ -62,7 +62,7 @@ int train_control_update(TrainControl *state, int epoch,
     // 两种停止条件同时满足时，优先记录提前停止的原因
     else if(epoch == next.max_epochs)
         next.reason = TRAIN_STOP_MAX_EPOCHS;
-    // 把本轮的停止原因和是否需要保存模型一起返回
+    // 将新状态和本轮决定一起交给调用者，最后一轮也可能是最佳轮次
     result.reason = next.reason;
     *state = next;
     *decision = result;

@@ -1,5 +1,4 @@
-/*本文件完成一轮训练和模型评估
-训练时根据样本的梯度更新权重和偏置，评估时只做前向传播。*/
+/*本文件按样本标记训练或评估网络。训练时更新权重和偏置，评估时保持参数不变。*/
 #include "train.h"
 #include "data.h"
 #include "mlp.h"
@@ -9,24 +8,24 @@
 #include <stdlib.h>
 
 /*——————————————训练用的临时数组——————————————*/
-// 所有数组共用一块内存，训练完只需释放一次
+// 本轮的临时数组共用一块内存，每条样本重复使用，轮末只需释放一次
 typedef struct {
-    double *storage;  //整块内存的起始地址
-    double *grad_in;  //输入层到隐藏层的权重梯度
-    double *batch_in;  //输入层到隐藏层的累计权重梯度
-    double *grad_mid;  //隐藏层到输出层的权重梯度
-    double *batch_mid;  //隐藏层到输出层的累计权重梯度
-    double *hid;  //隐藏层激活前的值
-    double *hid_stim;  //隐藏层激活后的值
-    double *delta_hid;  //隐藏层误差信号
-    double *grad_bias_hid;  //隐藏层偏置梯度
-    double *batch_bias_hid;  //隐藏层累计偏置梯度
-    double *out0;  //输出层归一化前的值
-    double *out;  //各类别的预测概率
-    double *delta_out;  //输出层误差信号
-    double *label_values;  //当前样本的独热标签
-    double *grad_bias_out;  //输出层偏置梯度
-    double *batch_bias_out;  //输出层累计偏置梯度
+    double *storage;  // 整块内存的起始地址
+    double *grad_in;  // 输入层到隐藏层的权重梯度
+    double *batch_in;  // 输入层到隐藏层的累计权重梯度
+    double *grad_mid;  // 隐藏层到输出层的权重梯度
+    double *batch_mid;  // 隐藏层到输出层的累计权重梯度
+    double *hid;  // 隐藏层激活前的值
+    double *hid_stim;  // 隐藏层激活后的值
+    double *delta_hid;  // 隐藏层误差信号
+    double *grad_bias_hid;  // 隐藏层偏置梯度
+    double *batch_bias_hid;  // 隐藏层累计偏置梯度
+    double *out0;  // 输出层归一化前的值
+    double *out;  // 各类别的预测概率
+    double *delta_out;  // 输出层误差信号
+    double *label_values;  // 当前样本的独热标签
+    double *grad_bias_out;  // 输出层偏置梯度
+    double *batch_bias_out;  // 输出层累计偏置梯度
 } TrainBuffers;
 
 // 计算临时数组一共需要多少个双精度数
@@ -46,7 +45,7 @@ static int init_train_buffers(
     size_t input_count, size_t output_count,
     int size_hid, int size_out)
 {
-    // 两组权重各存两份梯度，隐藏层和输出层还分别需要五个和六个数组
+    // 每组权重分别保存单个样本的梯度和批内累计梯度，另为隐藏层和输出层预留五个和六个数组
     size_t work_count = 0;
     if(!add_workspace(&work_count, input_count, 2) ||
        !add_workspace(&work_count, output_count, 2) ||
@@ -189,7 +188,7 @@ static int apply_momentum_update(
 }
 
 /*——————————————训练部分——————————————*/
-// 按文件顺序读完一轮样本，批量大小为 1 时逐样本更新
+// 按文件顺序训练一轮，动量法逐样本更新，速度在轮次之间保留
 static int train_epoch_impl(
     const char *data_path,
     double *weight_in, double *weight_mid,
@@ -205,7 +204,7 @@ static int train_epoch_impl(
             size_in != DATA_PIXELS || size_hid <= 0 || size_out != DATA_CLASSES ||
             batch_size <= 0 || !isfinite(learning_rate) || learning_rate <= 0.0)
         return -1;
-    // 权重数组的长度要能用整数表示
+    // 权重按一维下标访问，两层神经元个数相乘时不能超过整数上限
     if(size_in > INT_MAX / size_hid || size_out > INT_MAX / size_hid)
         return -1;
     // 每个样本对应一个标记，标记为 1 时参与训练，为 0 时跳过
@@ -248,7 +247,7 @@ static int train_epoch_impl(
     }
     double pixels[DATA_PIXELS];
     double total_loss = 0.0;
-    // 分别记录本轮和本批的训练样本数，整轮读完并检查通过后才返回成功
+    // 分别统计整轮和当前批次的训练样本数，查找标记时还要计入跳过的样本
     int samples = 0, batch_count = 0, result_count = -1, rows = 0;
     for(;;)
     {
@@ -292,7 +291,7 @@ static int train_epoch_impl(
                       buffers.delta_out, buffers.delta_hid,
                       buffers.grad_mid, buffers.grad_in, buffers.grad_bias_hid, buffers.grad_bias_out,
                       size_out, size_hid, size_in);
-            // 检查当前样本的四组梯度，防止异常值影响整批样本
+            // 权重和偏置的梯度都必须是有限数，检查通过后才能累加
             if(!finite_array(buffers.grad_in, (int)input_count) ||
                !finite_array(buffers.grad_mid, (int)output_count) ||
                !finite_array(buffers.grad_bias_hid, size_hid) || !finite_array(buffers.grad_bias_out, size_out))
@@ -347,7 +346,7 @@ static int train_epoch_impl(
             update_batch(weight_mid, buffers.batch_mid, (int)output_count, batch_count, learning_rate);
             update_batch(bias_hid, buffers.batch_bias_hid, size_hid, batch_count, learning_rate);
             update_batch(bias_out, buffers.batch_bias_out, size_out, batch_count, learning_rate);
-            // 更新后再检查一次，防止参数相减时溢出
+            // 即使调整量有限，相减的结果仍可能溢出，因此更新后还要检查参数
             for(int group = 0; group < 4; group++)
                 if(!finite_array(parameters[group], lengths[group]))
                     valid_batch = 0;
@@ -370,7 +369,7 @@ static int train_epoch_impl(
         }
     }
     close_data(fp);
-    // 临时数组都指向同一块内存，只释放起始地址
+    // 所有临时数组都在同一块内存中，只释放最初申请的整块内存
     free(buffers.storage);
     // 只在整轮成功时写入平均损失，空数据集单独处理以免除以零
     if(result_count >= 0)
@@ -445,7 +444,7 @@ int evaluate_dataset(
     if(selected != NULL)
         for(int i = 0; i < row_count; i++)
             if(selected[i] > 1) return -1;
-    // 这里只做前向传播，隐藏层和输出层各保留激活前后的两个数组
+    // 评估只保留隐藏层激活前后的值、输出层得分和预测概率，无需为梯度分配空间
     size_t count = 0;
     if(!add_workspace(&count, (size_t)size_hid, 2) ||
        !add_workspace(&count, (size_t)size_out, 2)) return -1;
@@ -466,7 +465,7 @@ int evaluate_dataset(
         if(status == DATA_ERR) break;
         if(status == DATA_EOF)
         {
-            // 读完全部数据且至少评估了一个样本，才能计算平均损失和准确率
+            // 文件样本总数与预期一致且至少评估了一条样本时，才写入损失和准确率
             if(rows == row_count && samples > 0)
             {
                 *mean_loss = total_loss / samples;

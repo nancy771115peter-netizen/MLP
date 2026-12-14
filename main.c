@@ -15,7 +15,7 @@
 #include <string.h>
 #include <time.h>
 
-// 默认从项目根目录下的数据文件夹中读取样本
+// 默认路径相对于程序的运行目录，从项目根目录启动时可直接找到数据文件
 #define DATA_DIRECTORY "dataset/"
 #define MAX_HIDDEN MODEL_MAX_HIDDEN
 #define MAX_EPOCHS 10000
@@ -28,7 +28,7 @@ typedef struct {
     int epochs;             // 最多训练的轮数
     double learning_rate;   // 更新权重和偏置时使用的学习率
     int patience;           // 允许连续未达标的轮数，设为 0 时关闭提前停止
-    double min_delta;       // 验证损失相对参考值的降幅超过此值时，等待轮数清零
+    double min_delta;       // 参考损失减去本轮损失大于此值时，等待计数清零
     const char *model_dir;  // 存放各次训练结果的父目录
     double momentum;        // 更新速度时保留上一次速度的比例
 } Config;
@@ -93,7 +93,7 @@ static int parse_options(int argc, char **argv, Config *config)
             fprintf(stderr, "Unknown option or missing value: %s\n", argv[i]);
             return 0;
         }
-        // 把 1 左移到当前选项对应的位置，检查这一位是否已置为 1
+        // 每个选项对应一个二进制位，若该位已经是 1，说明同一选项重复出现
         unsigned int flag = 1u << (unsigned int)option;
         if((seen & flag) != 0)
         {
@@ -142,7 +142,7 @@ static int parse_options(int argc, char **argv, Config *config)
             valid = parse_unsigned(value, MAX_EPOCHS, &number);
             config->patience = (int)number;
             break;
-        // 最小改善量可以为 0，此时验证损失只要下降就重新计数
+        // 最小改善量为 0 时，只要本轮损失低于参考损失就将等待计数清零
         case 6:
         {
             errno = 0;
@@ -223,7 +223,7 @@ static int count_samples(const char *path, int *class_counts)
 static int random_below(int bound)
 {
     uintmax_t value, range;
-    // 把一次随机取值看作一位，取值的种数就是进制的基数
+    // 把每次产生的随机数看作一位，用一次能产生的不同数值个数作为进制的基数
     uintmax_t base = (uintmax_t)RAND_MAX + 1;
     do
     {
@@ -235,7 +235,7 @@ static int random_below(int bound)
             value = value * base + (uintmax_t)rand();
             range *= base;
         } while(range < (uintmax_t)bound);
-    // 舍去末尾不足一组的数，使取余后每个下标出现的机会相同
+    // 只保留长度为给定上限整数倍的取值区间，使每个余数对应的取值个数相同
     } while(value >= range - range % (uintmax_t)bound);
     return (int)(value % (uintmax_t)bound);
 }
@@ -300,7 +300,7 @@ static int make_split(const char *path, int samples, const int *counts,
     memset(validation, 0, (size_t)samples);
     for(int c = 0; c < DATA_CLASSES; c++)
     {
-        // 在同一类别内从后往前交换编号，每次从尚未排好的位置中随机选一个
+        // 从后往前打乱同一类的样本编号，每次从尚未固定的编号中随机抽一个放到当前位置
         for(int j = counts[c] - 1; j > 0; j--)
         {
             int a = offsets[c] + j;
@@ -371,7 +371,7 @@ int main(int argc, char **argv)
     unsigned char *training = malloc((size_t)expected_samples);
     unsigned char *validation = malloc((size_t)expected_samples);
     int exit_code = 3;
-    // 只设置一次随机种子，先用于分层抽样，再用于初始化权重
+    // 随机种子固定为 42，先划分样本再初始化权重，便于重复实验
     srand(42);
     if(training == NULL || validation == NULL)
     {
@@ -439,7 +439,7 @@ int main(int argc, char **argv)
     {
         // 先把本轮损失设为无效值，便于发现训练中途退出的情况
         double mean_loss = NAN;
-        // 从读取训练样本开始计时，前向传播、反向传播和参数更新都计入本轮耗时
+        // 只统计本轮训练函数的耗时，包含读样本和更新参数，不含验证、保存模型和测试
         clock_t training_started = clock();
         // 逐个样本更新参数，动量系数为 0 时直接使用当前样本的梯度
         int samples = train_epoch_with_momentum(config.data_path, weight_in, weight_mid,
@@ -485,7 +485,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "Invalid training-control state after epoch %d.\n", epoch);
             goto cleanup;
         }
-        // 只要验证损失创下新低，就保存本轮模型，即使降幅还不足以重置等待轮数
+        // 即使本轮触发提前停止，只要验证损失创下新低，仍要先保存本轮模型
         if(decision.new_best)
         {
             // 记录最佳轮次和对应的训练配置，方便读回模型时核对
@@ -506,7 +506,7 @@ int main(int argc, char **argv)
                 goto cleanup;
             }
         }
-        // 训练损失按更新前的预测逐样本累加求平均，验证损失用轮末的同一组参数计算
+        // 训练损失取各样本更新参数前的损失均值，验证损失统一使用轮末参数计算
         if(printf("Epoch %d/%d | online_train_loss=%.*g | validation_loss=%.*g | "
                   "validation_accuracy=%.12f%% | best_epoch=%d | no_progress=%d | train_seconds=%.6f\n",
                   epoch, config.epochs,
