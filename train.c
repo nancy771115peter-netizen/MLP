@@ -1,414 +1,223 @@
-/*本文件按样本标记训练或评估网络。训练时更新权重和偏置，评估时保持参数不变。*/
+/*本文件统一实现逐样本 SGD、小批量 SGD 和动量法的训练与评估。*/
 #include "train.h"
-#include "data.h"
-#include "mlp.h"
-#include <limits.h>
+#include "pixel.h"
+#include "rng.h"
 #include <math.h>
-#include <stdint.h>
 #include <stdlib.h>
 
-/*——————————————训练用的临时数组——————————————*/
-// 本轮的临时数组共用一块内存，每条样本重复使用，轮末只需释放一次
-typedef struct {
-    double *storage;  // 整块内存的起始地址
-    double *grad_in;  // 输入层到隐藏层的权重梯度
-    double *batch_in;  // 输入层到隐藏层的累计权重梯度
-    double *grad_mid;  // 隐藏层到输出层的权重梯度
-    double *batch_mid;  // 隐藏层到输出层的累计权重梯度
-    double *hid;  // 隐藏层激活前的值
-    double *hid_stim;  // 隐藏层激活后的值
-    double *delta_hid;  // 隐藏层误差信号
-    double *grad_bias_hid;  // 隐藏层偏置梯度
-    double *batch_bias_hid;  // 隐藏层累计偏置梯度
-    double *out0;  // 输出层归一化前的值
-    double *out;  // 各类别的预测概率
-    double *delta_out;  // 输出层误差信号
-    double *label_values;  // 当前样本的独热标签
-    double *grad_bias_out;  // 输出层偏置梯度
-    double *batch_bias_out;  // 输出层累计偏置梯度
-} TrainBuffers;
-
-// 计算临时数组一共需要多少个双精度数
-static int add_workspace(size_t *total, size_t count, size_t copies)
+/*——————————————训练状态和洗牌——————————————*/
+int trainer_init(Trainer *t, Network *net, int batch_size, double momentum, int seed)
 {
-    size_t max_count = SIZE_MAX / sizeof(double);
-    // 先用剩余容量除以数组份数，避免直接相乘时溢出
-    if(count > (max_count - *total) / copies)
+    if(!t || t->net || !network_valid(net) || batch_size < 1 || seed <= 0 ||
+       !isfinite(momentum) || momentum < 0 || momentum >= 1 ||
+       (batch_size > 1 && momentum != 0)) return 0;
+
+    // 种子是正的有符号整数，与最高位为 1 的两个不同常量异或，得到两个非零初值
+    Trainer run = {
+        .net = net, .batch_size = batch_size, .momentum = momentum,
+        .order_rng = (uint32_t)seed ^ 0x9e3779b9u,
+        .image_rng = (uint32_t)seed ^ 0x85ebca6bu
+    };
+    run.scratch = malloc((2u * net->hidden + (size_t)net->outputs) * sizeof(double));
+    if(!run.scratch) return 0;
+    // 梯度和、速度的形状都与网络参数相同，各段的初值均为零
+    if((batch_size > 1 || momentum > 0) &&
+       !network_create(&run.state, net->inputs, net->hidden, net->outputs))
+    {
+        free(run.scratch);
         return 0;
-    *total += count * copies;
+    }
+    *t = run;
     return 1;
 }
 
-// 申请训练用的内存，按各个数组的大小分配空间
-static int init_train_buffers(
-    TrainBuffers *buffers,
-    size_t input_count, size_t output_count,
-    int size_hid, int size_out)
+void trainer_release(Trainer *t)
 {
-    // 每组权重分别保存单个样本的梯度和批内累计梯度，另为隐藏层和输出层预留五个和六个数组
-    size_t work_count = 0;
-    if(!add_workspace(&work_count, input_count, 2) ||
-       !add_workspace(&work_count, output_count, 2) ||
-       !add_workspace(&work_count, (size_t)size_hid, 5) ||
-       !add_workspace(&work_count, (size_t)size_out, 6))
-        return 0;
-    // 申请内存时全部清零，使第一批的梯度从零开始累加
-    buffers->storage = calloc(work_count, sizeof(double));
-    if(buffers->storage == NULL)
-        return 0;
-
-    // 每分出一个数组，就把指针移到下一段空闲内存的开头
-    double *cursor = buffers->storage;
-
-    // 输入层到隐藏层的权重梯度
-    buffers->grad_in = cursor;
-    cursor += input_count;
-    buffers->batch_in = cursor;
-    cursor += input_count;
-
-    // 隐藏层到输出层的权重梯度
-    buffers->grad_mid = cursor;
-    cursor += output_count;
-    buffers->batch_mid = cursor;
-    cursor += output_count;
-
-    // 隐藏层的输入、激活值、误差信号和两份偏置梯度
-    buffers->hid = cursor;
-    cursor += size_hid;
-    buffers->hid_stim = cursor;
-    cursor += size_hid;
-    buffers->delta_hid = cursor;
-    cursor += size_hid;
-    buffers->grad_bias_hid = cursor;
-    cursor += size_hid;
-    buffers->batch_bias_hid = cursor;
-    cursor += size_hid;
-
-    // 输出层的输入、预测概率、误差信号、标签和两份偏置梯度
-    buffers->out0 = cursor;
-    cursor += size_out;
-    buffers->out = cursor;
-    cursor += size_out;
-    buffers->delta_out = cursor;
-    cursor += size_out;
-    buffers->label_values = cursor;
-    cursor += size_out;
-    buffers->grad_bias_out = cursor;
-    cursor += size_out;
-    buffers->batch_bias_out = cursor;
-    return 1;
+    network_release(&t->state);
+    free(t->scratch);
+    *t = (Trainer){0};
 }
 
-/*——————————————梯度累加和参数更新——————————————*/
-// 清空上一批的累计梯度
-static void zero_gradients(double *grad, int size)
+// Fisher-Yates 洗牌。每次从尚未排定的前 i 个下标中随机选一个，放到第 i 个位置
+static void shuffle_order(int *order, int count, uint32_t *rng)
 {
-    for(int i = 0; i < size; i++)
-        grad[i] = 0.0;
-}
-
-// 把当前样本的梯度逐项加到本批的累计梯度中
-static int accumulate_gradients(double *batch_grad, double *grad, int size)
-{
-    if(!finite_array(grad, size) || !finite_array(batch_grad, size)) return 0;
-    for(int i = 0; i < size; i++) {
-        batch_grad[i] += grad[i];
-        // 两个有限数相加也可能溢出
-        if(!isfinite(batch_grad[i])) return 0;
-    }
-    return 1;
-}
-
-// 用本批的平均梯度更新一组权重或偏置
-static void update_batch(
-    double *weight, double *batch_grad,
-    int size, int batch_count, double learning_rate)
-{
-    // 把学习率除以本批的实际样本数，等价于先求梯度平均值再乘学习率
-    apply_gradient_update(weight, batch_grad, size, learning_rate / batch_count);
-    zero_gradients(batch_grad, size);
-}
-
-/*——————————————训练部分——————————————*/
-// 按文件顺序训练一轮，批量大小为 1 时每个训练样本更新一次参数
-static int train_epoch_impl(
-    const char *data_path,
-    double *weight_in, double *weight_mid,
-    double *bias_hid, double *bias_out,
-    int size_in, int size_hid, int size_out,
-    int batch_size, double learning_rate,
-    double *mean_loss,
-    const unsigned char *selected, int row_count)
-{
-    // 检查网络各层的大小、批量大小和学习率
-    if(data_path == NULL || weight_in == NULL || weight_mid == NULL ||
-            bias_hid == NULL || bias_out == NULL || mean_loss == NULL ||
-            size_in != DATA_PIXELS || size_hid <= 0 || size_out != DATA_CLASSES ||
-            batch_size <= 0 || !isfinite(learning_rate) || learning_rate <= 0.0)
-        return -1;
-    // 权重按一维下标访问，两层神经元个数相乘时不能超过整数上限
-    if(size_in > INT_MAX / size_hid || size_out > INT_MAX / size_hid)
-        return -1;
-    // 每个样本对应一个标记，标记为 1 时参与训练，为 0 时跳过
-    if(selected != NULL) {
-        if(row_count <= 0) return -1;
-        for(int i = 0; i < row_count; i++)
-            if(selected[i] > 1) return -1;
-    }
-    // 分别计算输入层到隐藏层、隐藏层到输出层的权重个数
-    size_t input_count = (size_t)size_in * (size_t)size_hid;
-    size_t output_count = (size_t)size_hid * (size_t)size_out;
-    // 开始训练前，检查两层权重和偏置是否都是有限数
-    if(!finite_array(weight_in, (int)input_count) ||
-       !finite_array(weight_mid, (int)output_count) ||
-       !finite_array(bias_hid, size_hid) || !finite_array(bias_out, size_out)) return -1;
-    // 一轮训练只申请一次临时数组，后面的样本重复使用
-    TrainBuffers buffers = {0};
-    if(!init_train_buffers(&buffers, input_count, output_count, size_hid, size_out))
-        return -1;
-    // 打开训练数据文件，打开失败时释放刚申请的内存
-    FILE *fp = open_data(data_path);
-    if(fp == NULL)
+    for(int i = count; i > 1; --i)
     {
-        free(buffers.storage);
-        return -1;
+        // 非零状态下 next_random 的结果为 1 到 UINT32_MAX。只接受前 limit 个数，
+        // 使可选数的总量恰好是 i 的整数倍，取余后每个下标被选中的机会相同
+        uint32_t n = (uint32_t)i, limit = UINT32_MAX - UINT32_MAX % n;
+        uint32_t x;
+        do { x = next_random(rng); } while(x > limit);
+        int j = (int)(x % n);
+        int tmp = order[i-1];
+        order[i-1] = order[j];
+        order[j] = tmp;
     }
-    double pixels[DATA_PIXELS];
-    double total_loss = 0.0;
-    // 分别统计整轮和当前批次的训练样本数，查找标记时还要计入跳过的样本
-    int samples = 0, batch_count = 0, result_count = -1, rows = 0;
-    for(;;)
+}
+
+/*——————————————三种参数更新方式——————————————*/
+// 处理一行 n 个参数，第 j 个参数的梯度为 scale * delta[j]，无需先生成完整梯度矩阵
+// state 为空时直接更新，有状态时由 beta 区分批内累加和动量更新
+// 循环内用 bad 记录是否出现过无穷大或非数值，整行均为有限值时返回 1
+static inline int update_row(double *restrict weights, double *restrict state,
+                             const double *restrict delta, int n, double scale,
+                             double rate, double beta)
+{
+    int bad = 0;
+    if(!state)
     {
-        int label_index;
-        // 读取一条样本的类别和归一化后的像素
-        int read_result = read_sample(fp, &label_index, pixels);
-        if(read_result == DATA_ERR)
-            break;
-        if(read_result == DATA_OK)
+        // 逐样本 SGD 每读完一条样本，就沿负梯度方向走一步
+        for(int j = 0; j < n; j++)
         {
-            // 按原文件中的样本顺序查标记，跳过验证样本时也要移到下一个标记
-            if(selected != NULL) {
-                if(rows >= row_count) break;
-                if(selected[rows++] == 0) continue;
-            }
-            if(samples == INT_MAX || label_index < 0 || label_index >= size_out)
-                break;
-            // 把类别编号转换成独热标签，正确类别置一，其余置零
-            for(int i = 0; i < size_out; i++)
-                buffers.label_values[i] = (i == label_index) ? 1.0 : 0.0;
-
-            int valid_input = 1;
-            // 归一化后的像素值应在零到一之间
-            for(int i = 0; i < size_in; i++)
-                if(!isfinite(pixels[i]) || pixels[i] < 0.0 || pixels[i] > 1.0)
-                    valid_input = 0;
-            if(!valid_input)
-                break;
-            // 前向传播，求隐藏层的激活值和各类别的预测概率
-            forward_pass(pixels, size_in, buffers.hid, buffers.hid_stim, size_hid,buffers.out0, buffers.out, size_out,weight_in, weight_mid, bias_hid, bias_out);
-            if(!finite_array(buffers.hid, size_hid) || !finite_array(buffers.hid_stim, size_hid) ||
-               !finite_array(buffers.out0, size_out) || !finite_array(buffers.out, size_out))
-               break;
-            // 用归一化前的输出计算交叉熵，累加的是本批参数更新前的损失
-            double sample_loss = loss_from_logits(buffers.out0, size_out, label_index);
-            if(!isfinite(sample_loss) || !isfinite(total_loss + sample_loss))
-                break;
-            total_loss += sample_loss;
-            // 反向传播，用同一组权重算出两层的权重梯度和偏置梯度
-            backpropagate(buffers.label_values, buffers.out, pixels, buffers.hid_stim, weight_mid,
-                      buffers.delta_out, buffers.delta_hid,
-                      buffers.grad_mid, buffers.grad_in, buffers.grad_bias_hid, buffers.grad_bias_out,
-                      size_out, size_hid, size_in);
-            // 权重和偏置的梯度都必须是有限数，检查通过后才能累加
-            if(!finite_array(buffers.grad_in, (int)input_count) ||
-               !finite_array(buffers.grad_mid, (int)output_count) ||
-               !finite_array(buffers.grad_bias_hid, size_hid) || !finite_array(buffers.grad_bias_out, size_out))
-               break;
-            // 分别累加两层的权重梯度和偏置梯度
-            if(!accumulate_gradients(buffers.batch_in, buffers.grad_in, (int)input_count) ||
-               !accumulate_gradients(buffers.batch_mid, buffers.grad_mid, (int)output_count) ||
-               !accumulate_gradients(buffers.batch_bias_hid, buffers.grad_bias_hid, size_hid) ||
-               !accumulate_gradients(buffers.batch_bias_out, buffers.grad_bias_out, size_out))
-               break;
-            // 梯度累加成功后，再把这个样本计入本轮和本批
-            samples++;
-            batch_count++;
-        }
-
-        // 凑满一批就更新参数，到文件末尾时也要处理剩下的样本
-        if(batch_count == batch_size || (read_result == DATA_EOF && batch_count > 0))
-        {
-            // 按相同顺序存放参数、累计梯度和数组长度，便于逐组检查
-            double *parameters[4] = {weight_in, weight_mid, bias_hid, bias_out};
-            double *gradients[4] = {buffers.batch_in, buffers.batch_mid, buffers.batch_bias_hid, buffers.batch_bias_out};
-            int lengths[4] = {(int)input_count, (int)output_count, size_hid, size_out};
-            int valid_batch = 1;
-            // 先检查四组参数和梯度，全部通过后再更新
-            for(int group = 0; group < 4; group++)
-            {
-                if(!finite_array(parameters[group], lengths[group]) ||!finite_array(gradients[group], lengths[group]))
-                    valid_batch = 0;
-                for(int j = 0; j < lengths[group]; j++)
-                {
-                    // 最后一批可能没有凑满，求平均时要除以实际样本数
-                    double average = gradients[group][j] / batch_count;
-                    // 按更新参数时的运算顺序检查调整量是否溢出
-                    double step = (learning_rate / batch_count) * gradients[group][j];
-                    if(!isfinite(average) || !isfinite(step))
-                        valid_batch = 0;
-                }
-            }
-            if(!valid_batch)
-                break;
-            // 更新两层权重和偏置，同时清空本批的累计梯度
-            update_batch(weight_in, buffers.batch_in, (int)input_count, batch_count, learning_rate);
-            update_batch(weight_mid, buffers.batch_mid, (int)output_count, batch_count, learning_rate);
-            update_batch(bias_hid, buffers.batch_bias_hid, size_hid, batch_count, learning_rate);
-            update_batch(bias_out, buffers.batch_bias_out, size_out, batch_count, learning_rate);
-            // 即使调整量有限，相减的结果仍可能溢出，因此更新后还要检查参数
-            for(int group = 0; group < 4; group++)
-                if(!finite_array(parameters[group], lengths[group]))
-                    valid_batch = 0;
-            if(!valid_batch)
-                break;
-            // 下一批从零个样本开始计数
-            batch_count = 0;
-        }
-        if(read_result == DATA_EOF)
-        {
-            // 选取部分样本训练时，检查文件中的样本总数和标记个数是否一致
-            if(selected != NULL && rows != row_count) break;
-            if(!finite_array(weight_in, (int)input_count) ||
-               !finite_array(weight_mid, (int)output_count) ||
-               !finite_array(bias_hid, size_hid) || !finite_array(bias_out, size_out))
-               break;
-            // 整轮训练完成，记录实际参与训练的样本数
-            result_count = samples;
-            break;
+            weights[j] -= rate * (scale * delta[j]);
+            bad |= !isfinite(weights[j]);
         }
     }
-    close_data(fp);
-    // 所有临时数组都在同一块内存中，只释放最初申请的整块内存
-    free(buffers.storage);
-    // 只在整轮成功时写入平均损失，空数据集单独处理以免除以零
-    if(result_count >= 0)
-        *mean_loss = samples == 0 ? 0.0 : total_loss / samples;
-    return result_count;
-}
-
-// 用文件里的全部样本训练一轮
-int train_epoch(
-    const char *data_path,
-    double *weight_in, double *weight_mid,
-    double *bias_hid, double *bias_out,
-    int size_in, int size_hid, int size_out,
-    int batch_size, double learning_rate, double *mean_loss)
-{
-    return train_epoch_impl(data_path, weight_in, weight_mid, bias_hid, bias_out,
-                            size_in, size_hid, size_out, batch_size, learning_rate,
-                            mean_loss, NULL, 0);
-}
-
-// 只用标记为 1 的样本训练一轮
-int train_epoch_selected(
-    const char *data_path,
-    double *weight_in, double *weight_mid,
-    double *bias_hid, double *bias_out,
-    int size_in, int size_hid, int size_out,
-    int batch_size, double learning_rate, double *mean_loss,
-    const unsigned char *selected, int row_count)
-{
-    if(selected == NULL || row_count <= 0) return -1;
-    return train_epoch_impl(data_path, weight_in, weight_mid, bias_hid, bias_out,
-                            size_in, size_hid, size_out, batch_size, learning_rate,
-                            mean_loss, selected, row_count);
-}
-
-/*——————————————模型评估部分——————————————*/
-// 用固定的权重和偏置计算平均交叉熵和识别准确率
-int evaluate_dataset(
-    const char *data_path,
-    double *weight_in, double *weight_mid,
-    double *bias_hid, double *bias_out,
-    int size_in, int size_hid, int size_out,
-    const unsigned char *selected, int row_count,
-    double *mean_loss, double *accuracy)
-{
-    // 平均损失和准确率要分别存放，防止两个结果互相覆盖
-    if(data_path == NULL || weight_in == NULL || weight_mid == NULL ||
-       bias_hid == NULL || bias_out == NULL || mean_loss == NULL ||
-       accuracy == NULL || mean_loss == accuracy || row_count <= 0 ||
-       size_in != DATA_PIXELS || size_out != DATA_CLASSES || size_hid <= 0 ||
-       size_in > INT_MAX / size_hid || size_out > INT_MAX / size_hid)
-        return -1;
-    // 检查模型参数，避免用异常的权重或偏置计算预测结果
-    if(!finite_array(weight_in, size_in * size_hid) ||
-       !finite_array(weight_mid, size_out * size_hid) ||
-       !finite_array(bias_hid, size_hid) || !finite_array(bias_out, size_out))
-        return -1;
-    // 指定评估范围时，逐个检查样本标记
-    if(selected != NULL)
-        for(int i = 0; i < row_count; i++)
-            if(selected[i] > 1) return -1;
-    // 评估只保留隐藏层激活前后的值、输出层得分和预测概率，无需为梯度分配空间
-    size_t count = 0;
-    if(!add_workspace(&count, (size_t)size_hid, 2) ||
-       !add_workspace(&count, (size_t)size_out, 2)) return -1;
-    double *storage = malloc(count * sizeof(double));
-    if(storage == NULL) return -1;
-    FILE *fp = open_data(data_path);
-    if(fp == NULL) { free(storage); return -1; }
-    // 依次分出隐藏层输入、隐藏层激活值、输出层输入和各类别概率
-    double *hid = storage, *activated = hid + size_hid;
-    double *logits = activated + size_hid, *probabilities = logits + size_out;
-    double pixels[DATA_PIXELS], total_loss = 0.0;
-    int rows = 0, samples = 0, correct = 0, result = -1;
-    // 逐条读取样本，分别统计读入数、参与评估的样本数和识别正确数
-    for(;;)
+    else if(beta == 0)
     {
-        int label;
-        int status = read_sample(fp, &label, pixels);
-        if(status == DATA_ERR) break;
-        if(status == DATA_EOF)
+        for(int j = 0; j < n; j++)
         {
-            // 文件样本总数与预期一致且至少评估了一条样本时，才写入损失和准确率
-            if(rows == row_count && samples > 0)
-            {
-                *mean_loss = total_loss / samples;
-                // 先转成浮点数再相除，保留准确率的小数部分
-                *accuracy = (double)correct / samples;
-                result = samples;
-            }
-            break;
+            // 小批量法先累加各样本的梯度，整批样本共用同一组权重
+            state[j] += scale * delta[j];
+            bad |= !isfinite(state[j]);
         }
-        // 先核对样本下标，再读取对应的标记，避免越界
-        if(rows >= row_count) break;
-        // 验证时只选验证样本，测试时可省略标记，使用全部样本
-        int use_sample = selected == NULL || selected[rows] != 0;
-        rows++;
-        if(!use_sample) continue;
-        // 前向传播，计算当前样本属于各个类别的概率
-        forward_pass(pixels, size_in, hid, activated, size_hid,
-                 logits, probabilities, size_out,
-                 weight_in, weight_mid, bias_hid, bias_out);
-        if(!finite_array(hid, size_hid) || !finite_array(activated, size_hid) ||
-           !finite_array(logits, size_out) || !finite_array(probabilities, size_out))
-            break;
-        // 按真实类别计算交叉熵，检查单个损失和累加结果
-        double sample_loss = loss_from_logits(logits, size_out, label);
-        if(!isfinite(sample_loss) || sample_loss < 0.0 ||
-           !isfinite(total_loss + sample_loss)) break;
-        total_loss += sample_loss;
-        // 取概率最大的类别作为预测结果，概率相同时保留编号较小的类别
+    }
+    else
+    {
+        for(int j = 0; j < n; j++)
+        {
+            // 动量法保留上次速度的 beta 倍，再加本次梯度。学习率只乘在更新量上
+            state[j] = beta * state[j] + scale * delta[j];
+            weights[j] -= rate * state[j];
+            bad |= !isfinite(weights[j]) | !isfinite(state[j]);
+        }
+    }
+    return !bad;
+}
+
+// 四组参数在内存中连续排列，可用一个循环完成整批更新，并将梯度和清零
+static int flush_batch(Trainer *t, double rate)
+{
+    if(!t->pending) return 1;
+    // 最后一个批次可能未满，用实际累加的样本数求均值
+    double step = rate / t->pending;
+    double *weights = t->net->storage, *sum = t->state.storage;
+    size_t count = parameter_count(t->net);
+    int bad = 0;
+    for(size_t i = 0; i < count; i++)
+    {
+        weights[i] -= step * sum[i];
+        sum[i] = 0.0;
+        bad |= !isfinite(weights[i]);
+    }
+    t->pending = 0;
+    return !bad;
+}
+
+/*——————————————单个样本的训练——————————————*/
+double train_step(Trainer *t, const double *x, int target, double rate)
+{
+    if(!t || !t->net || !x || !isfinite(rate) || rate <= 0.0) return NAN;
+    Network *net = t->net, *state = &t->state;
+    int h = net->hidden, k_count = net->outputs;
+    double *a = t->scratch, *dh = a + h, *out = dh + h;
+    double beta = t->momentum;
+    double loss = forward_pass(net, x, target, a, out);
+    // 两层误差必须在任何参数更新之前全部算完，此后 out 由概率变为输出层误差
+    if(!isfinite(loss) || !backpropagate(net, target, a, out, dh)) return NAN;
+
+    // 转置后的第一层第 p 行梯度为 x[p] * dh。像素为零时本次梯度为零，
+    // 但动量法仍要衰减历史速度并用它更新权重，只有 beta 为零时才能跳过
+    for(int p = 0; p < net->inputs; p++)
+    {
+        if(x[p] == 0 && beta == 0) continue;
+        size_t offset = (size_t)p*h;
+        if(!update_row(net->weight_in + offset, state->weight_in ? state->weight_in + offset : NULL,
+                       dh, h, x[p], rate, beta)) return NAN;
+    }
+    // 第二层第 k 行的梯度为 out[k] * a，偏置的梯度等于对应层的误差
+    for(int k = 0; k < k_count; k++)
+    {
+        size_t offset = (size_t)k*h;
+        if(!update_row(net->weight_mid + offset, state->weight_mid ? state->weight_mid + offset : NULL,
+                       a, h, out[k], rate, beta)) return NAN;
+    }
+    if(!update_row(net->bias_hid, state->bias_hid, dh, h, 1.0, rate, beta) ||
+       !update_row(net->bias_out, state->bias_out, out, k_count, 1.0, rate, beta)) return NAN;
+
+    // 逐样本法已在 update_row 中更新。小批量法只有在这一批凑齐时才更新
+    if(t->batch_size > 1 && ++t->pending == t->batch_size && !flush_batch(t, rate))
+        return NAN;
+    return loss;
+}
+
+/*——————————————单轮训练——————————————*/
+static int matches_dataset(const Network *net)
+{
+    return net && net->inputs == DATA_PIXELS && net->outputs == DATA_CLASSES;
+}
+
+int train_epoch(Trainer *t, const Dataset *data, DataSplit *split,
+                int shuffle, double augmentation, double rate, double *loss)
+{
+    if(!t || !matches_dataset(t->net) || t->pending || !data || !data->rows ||
+       !split || !split->training || split->n_train <= 0 || split->n_train > data->count ||
+       !loss || !isfinite(augmentation) || augmentation < 0 || augmentation > 2) return -1;
+
+    if(shuffle) shuffle_order(split->training, split->n_train, &t->order_rng);
+    double total = 0.0;
+    for(int i = 0; i < split->n_train; i++)
+    {
+        int index = split->training[i];
+        if(index < 0 || index >= data->count) return -1;
+        const Sample *sample = &data->rows[index];
+        const double *x = sample->pixels;
+        double image[DATA_PIXELS];
+        // 开启增强后仍保留约五分之一的原图。新图只在处理当前样本时使用
+        if(augmentation > 0 && next_random(&t->image_rng) % 5 != 0)
+        {
+            transform_image(x, image, augmentation, &t->image_rng);
+            x = image;
+        }
+        total += train_step(t, x, sample->label, rate);
+        if(!isfinite(total)) return -1;
+    }
+    // 处理末尾不足一批的样本。动量法的速度保存在 state 中，不在轮末清零
+    if(!flush_batch(t, rate)) return -1;
+    *loss = total / split->n_train;
+    return split->n_train;
+}
+
+/*——————————————验证集和测试集共用的评估流程——————————————*/
+int evaluate_dataset(const Network *net, const Dataset *data, const int *indices,
+                     int count, double *loss, double *accuracy)
+{
+    if(!matches_dataset(net) || !network_valid(net) || !data || !data->rows ||
+       count <= 0 || count > data->count || (!indices && count != data->count) ||
+       !loss || !accuracy || loss == accuracy) return -1;
+    // 整次评估复用一份激活值和概率数组，无须申请梯度或动量空间
+    double *a = malloc((size_t)net->hidden * sizeof(double));
+    if(!a) return -1;
+    int correct = 0;
+    double total = 0.0, out[DATA_CLASSES];
+    for(int i = 0; i < count; i++)
+    {
+        int index = indices ? indices[i] : i;
+        if(index < 0 || index >= data->count) goto error;
+        const Sample *sample = &data->rows[index];
+        total += forward_pass(net, sample->pixels, sample->label, a, out);
+        if(!isfinite(total)) goto error;
+        // 若多个类别并列，保留编号最小的一个
         int predicted = 0;
-        for(int i = 1; i < size_out; i++)
-            if(probabilities[i] > probabilities[predicted]) predicted = i;
-        // 预测类别与真实类别相同，正确数加一
-        correct += predicted == label;
-        samples++;
+        for(int k = 1; k < DATA_CLASSES; k++)
+            if(out[k] > out[predicted]) predicted = k;
+        correct += predicted == sample->label;
     }
-    // 正常读完或中途出错都要关闭文件并释放临时数组
-    close_data(fp);
-    free(storage);
-    return result;
+    free(a);
+    *loss = total / count;
+    *accuracy = (double)correct / count;
+    return count;
+error:
+    free(a);
+    return -1;
 }

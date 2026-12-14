@@ -13,6 +13,9 @@ from time import perf_counter
 
 ROOT = Path(__file__).resolve().parent
 SOURCES = ("main.c", "mlp.c", "data.c", "train.c", "train_control.c", "model_io.c", "pixel.c")
+GRADIENT_SOURCES = ("gradient_check.c", "mlp.c", "train.c", "pixel.c", "data.c")
+CFLAGS = ("-std=c11", "-O3", "-march=native", "-ffp-contract=off", "-fno-math-errno",
+          "-Wall", "-Wextra", "-Wpedantic")
 EPOCH_COUNT = 20
 SEED = 42
 # 隐藏层规模和学习率两组实验共用同一组基准结果，隐藏层有 32 个神经元，学习率为 0.01
@@ -50,22 +53,28 @@ def capture(command):
 def compile_program(source_dir, executable, sources=SOURCES):
     executable.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
-        ["gcc", "-std=c11", "-O3", "-march=native", "-ffp-contract=off", "-fno-math-errno", "-Wall", "-Wextra", "-Wpedantic",
-         *sources, "-lm", "-o", str(executable)],
+        ["gcc", *CFLAGS, *sources, "-lm", "-o", str(executable)],
         cwd=source_dir, check=True,
     )
 
 
-# 按分支当前的提交编号提取源文件，同一版本的不同参数组合共用一份源码
-def sources_at(branch):
-    revision = capture(["git", "rev-parse", f"refs/heads/{branch}"])
+# 按指定提交编译，控制实验、调优和跨分支测试使用同一个源码提取入口
+def committed_binary(branch, revision=None):
+    if revision is None:
+        revision = capture(["git", "rev-parse", f"refs/heads/{branch}"])
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("Expected a full Git commit hash")
     source_dir = ROOT / "build" / revision
     if not source_dir.is_dir():
         source_dir.mkdir(parents=True)
         archive = subprocess.check_output(["git", "archive", revision], cwd=ROOT)
         with tarfile.open(fileobj=io.BytesIO(archive)) as saved:
             saved.extractall(source_dir, filter="data")
-    return revision, source_dir
+    check = branch == "gradient-check"
+    executable = source_dir / ("check.exe" if check else "mlp.exe")
+    if not executable.is_file():
+        compile_program(source_dir, executable, GRADIENT_SOURCES if check else SOURCES)
+    return executable, revision
 
 
 # 以第一条记录的字段名作为表头，每条记录写入一行
@@ -76,57 +85,70 @@ def write_csv(path, rows):
         writer.writerows(rows)
 
 
-def read_metrics(stdout, settings):
-    # 每次实验都应有数据集划分记录、完整的逐轮验证结果、一次停止记录和一次测试结果
-    split = SPLIT.search(stdout)
-    stop_matches = list(STOP.finditer(stdout))
-    test_matches = list(TEST.finditer(stdout))
-    if split is None or len(stop_matches) != 1 or len(test_matches) != 1:
-        raise ValueError("Expected dataset counts, normal stop and exactly one test result")
-    training_count, validation_count, expected_test = map(int, split.groups())
-    reason, completed, best_epoch, best_loss, model_path = stop_matches[0].groups()
-    test_count, test_loss, test_accuracy = test_matches[0].groups()
-    if int(test_count) != expected_test or int(completed) != EPOCH_COUNT or reason != "max_epochs":
-        raise ValueError("Unexpected test count or epoch budget")
+# 两轮实验都按同一规则检查训练预算、逐轮顺序、最佳检查点和实际更新次数
+def read_history(stdout, training_count, batch_size, epochs):
+    stops = list(STOP.finditer(stdout))
+    if len(stops) != 1:
+        raise ValueError("Expected exactly one normal stop record")
+    reason, completed, best_epoch, best_loss, model_path = stops[0].groups()
+    if int(completed) != epochs or reason != "max_epochs":
+        raise ValueError("Unexpected epoch budget or stop reason")
     # 最后一批即使没有凑满也会更新一次，所以更新次数要向上取整
-    updates_per_epoch = math.ceil(training_count / settings["batch_size"])
+    updates_per_epoch = math.ceil(training_count / batch_size)
+    rates = re.findall(r" \| rate=" + NUMBER, stdout)
+    if len(rates) != epochs:
+        raise ValueError("Unexpected learning-rate count")
     history = []
     accumulated_seconds = 0.0
     # 按轮次检查记录是否连续，累计训练耗时只计算各轮训练部分
     for match in EPOCH.finditer(stdout):
         epoch, max_epochs, train_loss, val_loss, val_accuracy, best, _, seconds = match.groups()
-        if int(epoch) != len(history) + 1 or int(max_epochs) != EPOCH_COUNT:
+        if int(epoch) != len(history) + 1 or int(max_epochs) != epochs:
             raise ValueError("Unexpected epoch order reported by trainer")
         train_seconds = float(seconds)
         accumulated_seconds += train_seconds
         history.append({
-            "epoch": int(epoch), "online_train_loss": float(train_loss),
+            "epoch": int(epoch), "rate": float(rates[len(history)]), "online_train_loss": float(train_loss),
             "validation_loss": float(val_loss), "validation_accuracy_pct": float(val_accuracy),
             "best_epoch_so_far": int(best), "train_seconds": train_seconds,
             "cumulative_train_seconds": round(accumulated_seconds, 6),
             "cumulative_updates": int(epoch) * updates_per_epoch,
         })
-    if len(history) != EPOCH_COUNT or not 1 <= int(best_epoch) <= len(history):
+    if len(history) != epochs or not 1 <= int(best_epoch) <= len(history):
         raise ValueError("Missing epochs or invalid best-model selection")
     # 用逐轮记录核对最佳轮次，损失相同时取最早出现的一轮
     best = history[int(best_epoch) - 1]
     if best["validation_loss"] != float(best_loss) or best != min(history, key=lambda row: row["validation_loss"]):
         raise ValueError("Saved model is not the minimum validation-loss checkpoint")
+    return history, best, model_path.replace("\\", "/")
+
+
+def read_metrics(stdout, settings):
+    split = SPLIT.search(stdout)
+    tests = list(TEST.finditer(stdout))
+    if split is None or len(tests) != 1:
+        raise ValueError("Expected dataset counts and exactly one test result")
+    training_count, validation_count, expected_test = map(int, split.groups())
+    test_count, test_loss, test_accuracy = tests[0].groups()
+    if int(test_count) != expected_test:
+        raise ValueError("Unexpected test count")
+    history, best, model_path = read_history(
+        stdout, training_count, settings["batch_size"], settings["epochs"])
     return history, {
         "training_samples": training_count, "validation_samples": validation_count,
-        "test_samples": expected_test, "updates_per_epoch": updates_per_epoch,
-        "best_epoch": int(best_epoch), "best_validation_loss": float(best_loss),
+        "test_samples": expected_test, "updates_per_epoch": history[0]["cumulative_updates"],
+        "best_epoch": best["epoch"], "best_validation_loss": best["validation_loss"],
         "best_validation_accuracy_pct": best["validation_accuracy_pct"],
         "test_loss": float(test_loss), "test_accuracy_pct": float(test_accuracy),
-        "total_train_seconds": round(accumulated_seconds, 6),
-        "model_file": model_path.replace("\\", "/"),
+        "total_train_seconds": history[-1]["cumulative_train_seconds"],
+        "model_file": model_path,
     }
 
 
 # 运行一组实验，将使用的参数、日志、最佳模型和逐轮数据放在同一目录下
 def run_case(case, output_root, data_files, compiler):
     branch, hidden, rate, batch_size, momentum = CASES[case]
-    revision, source_dir = sources_at(branch)
+    executable, revision = committed_binary(branch)
     case_dir = output_root / case
     metadata = case_dir / "run.json"
     settings = {
@@ -143,9 +165,6 @@ def run_case(case, output_root, data_files, compiler):
         print(f"{case}: already complete", flush=True)
         return
     case_dir.mkdir(parents=True, exist_ok=False)
-    executable = source_dir / "mlp.exe"
-    if not executable.exists():
-        compile_program(source_dir, executable)
     # 统一训练轮数并关闭提前停止，便于在相同轮次比较各组结果
     arguments = [
         "--dataset", "dataset/train.csv", "--test-dataset", "dataset/test.csv",
@@ -210,7 +229,7 @@ def main():
     experiment = subcommands.add_parser("run", help="Run the committed experiment cases")
     experiment.add_argument("cases", nargs="*", metavar="CASE",
                             help="Available cases: " + ", ".join(CASES))
-    experiment.add_argument("--output", default="results", type=Path,
+    experiment.add_argument("--output", default="results/unified/control", type=Path,
                             help="Path relative to the repository root")
     args = parser.parse_args()
     # 单独构建时使用当前工作目录的源码，运行对照实验时使用各分支已提交的版本

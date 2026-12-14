@@ -1,7 +1,15 @@
-/*本文件根据每轮的验证损失记录最佳轮次，并判断何时结束训练。*/
+/*本文件计算每轮学习率，根据验证损失记录最佳轮次，并判断何时结束训练。*/
 #include "train_control.h"
 #include <math.h>
 #include <stddef.h>
+
+// 将 1 到 epochs 轮映射到 0 到圆周率。只训练一轮或关闭衰减时始终用初始学习率
+double learning_rate_at(double initial, double final_ratio, int epoch, int epochs)
+{
+    if(epochs == 1 || final_ratio == 1.0) return initial;
+    double angle = 3.141592653589793 * (epoch - 1) / (epochs - 1);
+    return initial * (final_ratio + (1 - final_ratio) * (1 + cos(angle)) / 2);
+}
 
 // 初始化训练轮数上限、允许连续未达标的轮数和最小改善量
 int train_control_init(TrainControl *state, int max_epochs,

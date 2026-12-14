@@ -19,6 +19,13 @@ static void rejected(TrainControl *s, int epoch, double loss)
 
 int main(void)
 {
+    // 固定学习率、仅训练一轮和余弦衰减的两个端点
+    assert(learning_rate_at(0.1, 1.0, 3, 5) == 0.1);
+    assert(learning_rate_at(0.1, 0.1, 1, 1) == 0.1);
+    assert(learning_rate_at(0.1, 0.1, 1, 5) == 0.1);
+    assert(fabs(learning_rate_at(0.1, 0.1, 3, 5) - 0.055) < 1e-12);
+    assert(fabs(learning_rate_at(0.1, 0.1, 5, 5) - 0.01) < 1e-12);
+
     TrainControl s = {0};
     TrainDecision d = {0};
     assert(train_control_init(&s, 20, 3, 0.125));

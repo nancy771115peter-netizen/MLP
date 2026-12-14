@@ -8,7 +8,6 @@ import argparse
 import csv
 import hashlib
 import json
-import math
 import re
 import subprocess
 import statistics
@@ -39,20 +38,8 @@ def binaries(root):
         raise ValueError("Compiler changed: use a new output directory")
     if digest("dataset/train.csv") != source["train_sha256"]:
         raise ValueError("train.csv has changed")
-    tools = {}
-    for branch, revision in source["commits"].items():
-        source_dir = Path("build").resolve()/revision
-        if not source_dir.is_dir():
-            import io, tarfile
-            archive = subprocess.check_output(["git", "archive", revision])
-            with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
-                tar.extractall(source_dir, filter="data")
-        check = branch == "gradient-check"
-        exe = source_dir/("check.exe" if check else "mlp.exe")
-        if not exe.is_file():
-            ex.compile_program(source_dir,exe,("gradient_check.c","mlp.c") if check else ex.SOURCES)
-        tools[branch] = (exe, revision)
-    return tools
+    return {branch: ex.committed_binary(branch, revision)
+            for branch, revision in source["commits"].items()}
 
 def config(method, hidden, rate, epochs, param, aug=1., shuffle=1, xavier=1, ratio=0.05, seed=43):
     return dict(branch=BRANCHES[method], hidden=hidden, learning_rate=rate, epochs=epochs,
@@ -105,31 +92,15 @@ def train(root, tools, item):
     if (tr,va,te)!=(7660,1915,0) or ex.TEST.search(out):
         raise ValueError("Unexpected sample counts or test exposure")
     split = re.search(r"Split id=([0-9a-f]+)",out)[1]
-    reason, completed, epoch, val_loss, model = ex.STOP.search(out).groups()
-    model = Path(model).as_posix()
-    rates = re.findall(r" \| rate="+ex.NUMBER,out)
-    history, total = [],0.
-    for i,m in enumerate(ex.EPOCH.finditer(out)):
-        it, budget, tl, vl, acc, best, _, seconds = m.groups()
-        total += float(seconds)
-        step = math.ceil(tr/conf["batch_size"])
-        if int(it)!=i+1 or int(budget)!=conf["epochs"]:
-            raise ValueError("Unexpected epoch sequence")
-        history.append(dict(epoch=i+1, rate=float(rates[i]), online_train_loss=float(tl),
-                            validation_loss=float(vl), validation_accuracy_pct=float(acc),
-                            best_epoch_so_far=int(best), train_seconds=float(seconds),
-                            cumulative_train_seconds=round(total,6), cumulative_updates=(i+1)*step))
-    best = min(history,key=lambda row:row["validation_loss"])
-    if reason!="max_epochs" or len(history)!=int(completed) or int(completed)!=conf["epochs"] \
-       or best["epoch"]!=int(epoch) or best["validation_loss"]!=float(val_loss):
-        raise ValueError("Bad checkpoint or epoch count")
+    history, best, model = ex.read_history(out, tr, conf["batch_size"], conf["epochs"])
     ex.write_csv(d/"epochs.csv",history)
-    summary = dict(case=name,**conf,commit=revision,split_id=split,best_epoch=int(epoch),
-                   val_loss=float(val_loss),val_acc=best["validation_accuracy_pct"],
-                   train_seconds=round(total,6),run_seconds=round(elapsed,3),model_file=model)
+    summary = dict(case=name, **conf, commit=revision, split_id=split, best_epoch=best["epoch"],
+                   val_loss=best["validation_loss"], val_acc=best["validation_accuracy_pct"],
+                   train_seconds=history[-1]["cumulative_train_seconds"],
+                   run_seconds=round(elapsed,3), model_file=model)
     save(stamp,dict(settings=conf,arguments=flags,commit=revision,summary=summary,
                     model_sha256=digest(model)))
-    print(f"done {name}: val={summary['val_acc']:.3f}% best={epoch} elapsed={elapsed:.1f}s",flush=True)
+    print(f"done {name}: val={summary['val_acc']:.3f}% best={best['epoch']} elapsed={elapsed:.1f}s",flush=True)
     return summary
 
 def run_jobs(root,tools,jobs,workers):
@@ -277,7 +248,7 @@ def evaluate(root,tools):
 def main():
     cli=argparse.ArgumentParser(description=__doc__)
     cli.add_argument("phase",choices=["screen","repeat","refine","select","test","check","audit"])
-    cli.add_argument("--output",type=Path,default=Path("results/pixel-v2"))
+    cli.add_argument("--output",type=Path,default=Path("results/unified"))
     cli.add_argument("--workers",type=int,default=3)
     args=cli.parse_args()
     root=args.output
