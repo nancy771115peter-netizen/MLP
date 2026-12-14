@@ -1,8 +1,9 @@
 /*用人工构造的样本检查分层划分和模型评估，整个测试不更新网络参数。*/
-// 临时改名以便直接测试主程序中的内部函数，测试入口仍由本文件提供
-#define main course_program_main
-#include "../main.c"
-#undef main
+#include "../train.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <assert.h>
 
 #define FIXTURE "build/course_sgd/evaluation_fixture.csv"
@@ -24,92 +25,85 @@ static void check_split(void)
     for(int c = 0; c < DATA_CLASSES; c++)
         for(int j = 0; j < 10 + c % 3; j++) write_row(fp, c);
     assert(fclose(fp) == 0);
-    int counts[DATA_CLASSES] = {0};
-    int samples = count_samples(FIXTURE, counts);
-    assert(samples > 0 && samples < 500);
-    unsigned char training[500], validation[500], repeated[500], other[500];
+    Dataset data = {0};
+    DataSplit split = {0}, again = {0};
+    assert(load_dataset(FIXTURE, &data) && data.count < 500);
     srand(42);
-    int selected = make_split(FIXTURE, samples, counts, training, validation);
-    assert(selected == samples / 5);
-    // 重设同一个随机种子，逐项比较两次划分的结果
+    assert(split_dataset(&data, &split));
     srand(42);
-    assert(make_split(FIXTURE, samples, counts, other, repeated) == selected);
-    assert(memcmp(training, other, (size_t)samples) == 0);
-    assert(memcmp(validation, repeated, (size_t)samples) == 0);
-    int row = 0, total = 0;
+    assert(split_dataset(&data, &again));
+    assert(split.n_val == data.count / 5 && split.n_train + split.n_val == data.count);
+    assert(split.split_id == again.split_id);
+    assert(split.n_val == again.n_val && split.n_train == again.n_train);
+    assert(!memcmp(split.training, again.training, split.n_train * sizeof(int)));
+    assert(!memcmp(split.validation, again.validation, split.n_val * sizeof(int)));
+
+    // 逐个编号核对样本覆盖情况，验证各类名额之和与取整规则
+    int seen[500] = {0}, counts[DATA_CLASSES] = {0};
+    for(int i = 0; i < split.n_train; i++)
+    {
+        int row = split.training[i];
+        assert(row >= 0 && row < data.count);
+        seen[row]++;
+    }
+    for(int i = 0; i < split.n_val; i++)
+    {
+        int row = split.validation[i];
+        assert(row >= 0 && row < data.count);
+        seen[row]++;
+        counts[data.rows[row].label]++;
+    }
+    for(int i = 0; i < data.count; i++) assert(seen[i] == 1);
     for(int c = 0; c < DATA_CLASSES; c++)
     {
-        int in_class = 0;
-        for(int j = 0; j < counts[c]; j++, row++)
-        {
-            // 同一条样本必须且只能属于训练集或验证集中的一组
-            assert(training[row] <= 1 && validation[row] <= 1);
-            assert(training[row] + validation[row] == 1);
-            in_class += validation[row];
-        }
-        // 每一类至多多分一个验证名额，还要给训练集留出样本
-        assert(in_class == counts[c] / 5 || in_class == counts[c] / 5 + 1);
-        assert(in_class > 0 && in_class < counts[c]);
-        total += in_class;
+        int quota = (10 + c % 3) / 5;
+        assert(counts[c] == quota || counts[c] == quota + 1);
     }
-    assert(row == samples && total == selected);
+    release_split(&split);
+    release_split(&again);
+    release_dataset(&data);
 }
 
-// 将权重和偏置全部置零，40 类概率相等，程序应选编号最小的第 0 类
+// 全零模型的 40 类概率相等，程序应选编号最小的第 0 类
 static void check_evaluation(void)
 {
     FILE *fp = fopen(FIXTURE, "wb");
     assert(fp != NULL);
     write_row(fp, 0); write_row(fp, 1); write_row(fp, 0);
     assert(fclose(fp) == 0);
-    double wi[DATA_PIXELS] = {0}, wm[DATA_CLASSES] = {0};
-    double bh[1] = {0}, bo[DATA_CLASSES] = {0};
-    // 只选两条第 0 类的样本，预测应全部正确，每条损失等于 40 的自然对数
-    unsigned char selected[3] = {1, 0, 1};
+    Dataset data = {0};
+    Network net = {0};
+    assert(load_dataset(FIXTURE, &data) && data.count == 3);
+    assert(network_create(&net, DATA_PIXELS, 1, DATA_CLASSES));
+    int selected[] = {0, 2};
     double mean = -1.0, accuracy = -1.0;
-    int count = evaluate_dataset(FIXTURE, wi, wm, bh, bo,
-                                DATA_PIXELS, 1, DATA_CLASSES, selected, 3,
-                                &mean, &accuracy);
-    assert(count == 2 && fabs(mean - log(40.0)) < 1e-12 && accuracy == 1.0);
-    // 去掉筛选标记后，三条样本中有两条属于第 0 类
-    count = evaluate_dataset(FIXTURE, wi, wm, bh, bo,
-                             DATA_PIXELS, 1, DATA_CLASSES, NULL, 3,
-                             &mean, &accuracy);
-    assert(count == 3 && fabs(mean - log(40.0)) < 1e-12);
-    assert(fabs(accuracy - 2.0 / 3.0) < 1e-12);
-    // 评估前后逐项核对权重和偏置，确保评估不会训练模型
-    for(int i = 0; i < DATA_PIXELS; i++) assert(wi[i] == 0.0);
-    for(int i = 0; i < DATA_CLASSES; i++) assert(wm[i] == 0.0 && bo[i] == 0.0);
-    assert(bh[0] == 0.0);
+    assert(evaluate_dataset(&net, &data, selected, 2, &mean, &accuracy) == 2);
+    assert(fabs(mean - log(40.0)) < 1e-12 && accuracy == 1.0);
+    assert(evaluate_dataset(&net, &data, NULL, 3, &mean, &accuracy) == 3);
+    assert(fabs(mean - log(40.0)) < 1e-12 && fabs(accuracy - 2.0 / 3.0) < 1e-12);
+    for(size_t i = 0; i < parameter_count(&net); i++) assert(net.storage[i] == 0.0);
 
-    mean = -7.0; accuracy = -9.0;
-    // 文件实际有三条样本，故意把总数写成两条，检查失败时原来的两个结果是否保留
-    assert(evaluate_dataset(FIXTURE, wi, wm, bh, bo, DATA_PIXELS, 1,
-                            DATA_CLASSES, NULL, 2, &mean, &accuracy) == -1);
+    // 评估失败时保留调用者之前的结果
+    mean = -7.0;
+    accuracy = -9.0;
+    assert(evaluate_dataset(&net, &data, NULL, 2, &mean, &accuracy) == -1);
+    assert(evaluate_dataset(&net, &data, selected, 0, &mean, &accuracy) == -1);
+    selected[1] = 3;
+    assert(evaluate_dataset(&net, &data, selected, 2, &mean, &accuracy) == -1);
+    net.bias_out[0] = NAN;
+    assert(evaluate_dataset(&net, &data, NULL, 3, &mean, &accuracy) == -1);
     assert(mean == -7.0 && accuracy == -9.0);
-    // 分别检查没有选中样本、标记超出范围和偏置无效的情况
-    memset(selected, 0, sizeof(selected));
-    assert(evaluate_dataset(FIXTURE, wi, wm, bh, bo, DATA_PIXELS, 1,
-                            DATA_CLASSES, selected, 3, &mean, &accuracy) == -1);
-    selected[0] = 2;
-    assert(evaluate_dataset(FIXTURE, wi, wm, bh, bo, DATA_PIXELS, 1,
-                            DATA_CLASSES, selected, 3, &mean, &accuracy) == -1);
-    assert(mean == -7.0 && accuracy == -9.0);
-    bo[0] = NAN;
-    assert(evaluate_dataset(FIXTURE, wi, wm, bh, bo, DATA_PIXELS, 1,
-                            DATA_CLASSES, NULL, 3, &mean, &accuracy) == -1);
-    bo[0] = 0.0;
+    network_release(&net);
+    release_dataset(&data);
 
+    // 非法控制字符不能让读取过程提前结束，缓存也不应保留前面有效的行
     fp = fopen(FIXTURE, "wb");
-    assert(fp != NULL);
+    assert(fp);
     write_row(fp, 0);
     assert(fputc(0x1a, fp) != EOF);
     write_row(fp, 1);
     assert(fclose(fp) == 0);
-    // 插入的控制字符应被识别为非法数据，不能让程序提前结束读取并漏掉第二条样本
-    assert(evaluate_dataset(FIXTURE, wi, wm, bh, bo, DATA_PIXELS, 1,
-                            DATA_CLASSES, NULL, 1, &mean, &accuracy) == -1);
-    assert(mean == -7.0 && accuracy == -9.0);
+    assert(!load_dataset(FIXTURE, &data) && !data.rows && data.count == 0);
 }
 
 int main(void)

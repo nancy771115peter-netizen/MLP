@@ -8,7 +8,7 @@ import csv
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import experiment as ex
-from runs import BRANCHES, binaries, check_gradients, digest
+from runs import BRANCHES, check_gradients, digest
 
 def run(exe, args, fail=False):
     process=subprocess.run([exe,*args],stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
@@ -47,7 +47,7 @@ def main():
     os.chdir(ex.ROOT)
     (ex.ROOT/"build").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ex.ROOT/"build") as tmp:
-        tools=binaries(Path(tmp))
+        tools={name: ex.committed_binary(name) for name in [*BRANCHES.values(),"gradient-check"]}
         check_gradients(Path(tmp),tools)
         prev=Path.cwd()
         try:
@@ -71,13 +71,10 @@ def main():
             assert b[0]==a[0] and b[1]!=a[1] and b[2]!=a[2]
             assert fit(batch,[*seed,"--batch-size","7"])[2]!=a[2]
             assert fit(momentum,[*seed,"--momentum","0.8"])[2]!=a[2]
-            for flag,val in [("--train-seed","-1"),("--augment","nan"),("--augment","2.1"),
-                             ("--shuffle","2"),("--final-ratio","0"),("--xavier","yes"),
-                             ("--validation-only","2")]:
-                log=run(sgd,[flag,val],fail=True)
-                assert "Invalid value" in log
-            run(sgd,["--evaluate","tiny.csv","--epochs","2"],fail=True)
             run(sgd,["--evaluate","tiny.csv","--test-dataset","tiny.csv"],fail=True)
+            for exe, flag, value in [(batch,"--batch-size","0"),(batch,"--batch-size","10001"),
+                                     (momentum,"--momentum","1"),(momentum,"--momentum","-0.1")]:
+                assert "Invalid value" in run(exe,[flag,value],fail=True)
             print("PASS: tuned presets, reproducibility, isolated validation/test, fixed split, B=1 and beta=0, "
                   "argument rejection, 243 numerical derivatives")
         finally:

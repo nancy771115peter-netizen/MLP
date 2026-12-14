@@ -1,11 +1,11 @@
-/*本文件负责备份和恢复网络参数，读写模型文件，并为每次训练创建保存目录。*/
+/*本文件负责读写模型文件，并为每次训练创建保存目录。*/
 /*——————————————文件操作所需的系统接口——————————————*/
 // 在使用可移植系统接口时，先指定接口版本，让系统头文件声明文件描述符转文件流等函数
 // 数值 200809 表示采用 2008 年版标准，末尾的字母表示长整型常量
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
 #endif
-#include "model_io.h"  // 模型备份、文件读写和保存路径的声明
+#include "model_io.h"  // 文件读写和保存路径的声明
 #include "data.h"      // 计算参数个数所需的像素数和类别数
 #include <errno.h>     // 区分目录已存在、数值越界等错误
 #include <fcntl.h>     // 设置文件创建方式，防止覆盖已有的临时文件
@@ -28,44 +28,13 @@
 #endif
 
 /*——————————————模型参数检查——————————————*/
-// 计算两层权重和两层偏置的总个数
-static size_t parameter_count(int hidden)
+// 磁盘文件按 [隐藏节点][像素] 存放 W1，内存始终按 [像素][隐藏节点] 存放
+// 只在文件边界转换下标，读写共用同一规则。W2、b1、b2 的顺序保持不变
+static size_t memory_index(size_t file_index, int hidden)
 {
-    return (size_t)DATA_PIXELS * (size_t)hidden +
-           (size_t)DATA_CLASSES * (size_t)hidden + (size_t)hidden + DATA_CLASSES;
-}
-
-// 检查模型是否为空，防止重复申请内存时丢失原来的地址
-static int empty_model(const ModelSnapshot *model)
-{
-    return model != NULL && model->hidden == 0 && model->storage == NULL &&
-           model->weight_in == NULL && model->weight_mid == NULL &&
-           model->bias_hid == NULL && model->bias_out == NULL;
-}
-
-// 检查隐藏层大小以及四组参数在连续内存中的起始位置
-static int valid_shape(const ModelSnapshot *model)
-{
-    return model != NULL && model->hidden > 0 && model->hidden <= MODEL_MAX_HIDDEN &&
-           model->storage != NULL && model->weight_in == model->storage &&
-           model->weight_mid == model->weight_in + (size_t)DATA_PIXELS * (size_t)model->hidden &&
-           model->bias_hid == model->weight_mid + (size_t)DATA_CLASSES * (size_t)model->hidden &&
-           model->bias_out == model->bias_hid + model->hidden;
-}
-
-// 逐个检查参数，遇到无穷大或非数值就返回失败
-static int finite_values(const double *values, size_t count)
-{
-    if(values == NULL) return 0;
-    for(size_t i = 0; i < count; i++)
-        if(!isfinite(values[i])) return 0;
-    return 1;
-}
-
-// 先检查各数组的位置，再检查整块内存里的参数值
-static int valid_model(const ModelSnapshot *model)
-{
-    return valid_shape(model) && finite_values(model->storage, parameter_count(model->hidden));
+    if(file_index >= (size_t)DATA_PIXELS * hidden) return file_index;
+    size_t j = file_index / DATA_PIXELS, p = file_index % DATA_PIXELS;
+    return p * hidden + j;
 }
 
 // 检查训练配置、最佳轮次、样本数和验证损失是否在允许范围内
@@ -74,74 +43,12 @@ static int valid_metadata(const ModelMetadata *meta)
     return meta != NULL && meta->max_epochs > 0 && meta->max_epochs <= 10000 &&
            meta->best_epoch > 0 && meta->best_epoch <= meta->max_epochs &&
            meta->patience >= 0 && meta->patience <= 10000 && meta->seed > 0 &&
-           // 批量大小必须为正，文件中保留训练时设置的批量大小
-           meta->batch_size > 0 && meta->training_samples > 0 && meta->validation_samples > 0 &&
+           meta->batch_size > 0 && (meta->batch_size == 1 || meta->momentum == 0.0) &&
+           meta->training_samples > 0 && meta->validation_samples > 0 &&
+           isfinite(meta->momentum) && meta->momentum >= 0.0 && meta->momentum < 1.0 &&
            isfinite(meta->learning_rate) && meta->learning_rate > 0.0 &&
            isfinite(meta->min_delta) && meta->min_delta >= 0.0 &&
            isfinite(meta->validation_loss) && meta->validation_loss >= 0.0;
-}
-
-/*——————————————模型的备份和恢复——————————————*/
-// 根据隐藏层大小为模型副本申请内存
-int model_snapshot_create(ModelSnapshot *model, int hidden)
-{
-    if(!empty_model(model) || hidden <= 0 || hidden > MODEL_MAX_HIDDEN) return 0;
-    // 先检查参数总数，防止换算成字节数时溢出
-    size_t count = parameter_count(hidden);
-    if(count > SIZE_MAX / sizeof(double)) return 0;
-    ModelSnapshot result = {0};
-    result.storage = calloc(count, sizeof(double));
-    if(result.storage == NULL) return 0;
-    result.hidden = hidden;
-    // 依次存放输入层到隐藏层的权重、隐藏层到输出层的权重和两层偏置
-    result.weight_in = result.storage;
-    result.weight_mid = result.weight_in + (size_t)DATA_PIXELS * (size_t)hidden;
-    result.bias_hid = result.weight_mid + (size_t)DATA_CLASSES * (size_t)hidden;
-    result.bias_out = result.bias_hid + hidden;
-    *model = result;
-    return 1;
-}
-
-// 四组参数共用一块内存，释放后把各个指针和隐藏层大小清零
-void model_snapshot_release(ModelSnapshot *model)
-{
-    if(model == NULL) return;
-    free(model->storage);
-    memset(model, 0, sizeof(*model));
-}
-
-// 把当前网络的权重和偏置备份到模型中
-int model_snapshot_capture(ModelSnapshot *model,
-    const double *weight_in, const double *weight_mid,
-    const double *bias_hid, const double *bias_out)
-{
-    if(!valid_shape(model)) return 0;
-    size_t in_count = (size_t)DATA_PIXELS * (size_t)model->hidden;
-    size_t mid_count = (size_t)DATA_CLASSES * (size_t)model->hidden;
-    // 先检查四组参数，避免复制到一半才发现错误，破坏原有备份
-    if(!finite_values(weight_in, in_count) || !finite_values(weight_mid, mid_count) ||
-       !finite_values(bias_hid, (size_t)model->hidden) || !finite_values(bias_out, DATA_CLASSES))
-        return 0;
-    // 复制数组中的数值，后续训练修改权重时就不会影响备份
-    memcpy(model->weight_in, weight_in, in_count * sizeof(double));
-    memcpy(model->weight_mid, weight_mid, mid_count * sizeof(double));
-    memcpy(model->bias_hid, bias_hid, (size_t)model->hidden * sizeof(double));
-    memcpy(model->bias_out, bias_out, DATA_CLASSES * sizeof(double));
-    return 1;
-}
-
-// 用备份的权重和偏置恢复网络，供训练结束后测试
-int model_snapshot_restore(const ModelSnapshot *model,
-    double *weight_in, double *weight_mid, double *bias_hid, double *bias_out)
-{
-    // 先确认备份有效且四个输出指针都非空，接收数组的长度由调用者保证
-    if(!valid_model(model) || weight_in == NULL || weight_mid == NULL ||
-       bias_hid == NULL || bias_out == NULL) return 0;
-    memcpy(weight_in, model->weight_in, (size_t)DATA_PIXELS * (size_t)model->hidden * sizeof(double));
-    memcpy(weight_mid, model->weight_mid, (size_t)DATA_CLASSES * (size_t)model->hidden * sizeof(double));
-    memcpy(bias_hid, model->bias_hid, (size_t)model->hidden * sizeof(double));
-    memcpy(bias_out, model->bias_out, DATA_CLASSES * sizeof(double));
-    return 1;
 }
 
 /*——————————————读取模型文件——————————————*/
@@ -216,17 +123,19 @@ static int double_field(FILE *fp, const char *name, double *value)
 }
 
 // 从文件中读回模型参数和训练记录
-int model_load(const char *path, ModelSnapshot *model, ModelMetadata *metadata)
+int model_load(const char *path, Network *model, ModelMetadata *metadata)
 {
-    if(path == NULL || !empty_model(model) || metadata == NULL) return 0;
+    if(path == NULL || !model || model->storage || metadata == NULL) return 0;
     FILE *fp = fopen(path, "rb");
     if(fp == NULL) return 0;
     // 先把读到的内容放在临时变量中，全部检查通过后再交给调用者
-    ModelSnapshot result = {0};
+    Network result = {0};
     ModelMetadata meta = {0};
     int input = 0, hidden = 0, output = 0, count = 0;
-    // 核对文件格式、各层大小、激活函数和训练时使用的计算方法
-    int valid = expect(fp, "MLP_MODEL") && expect(fp, "1") &&
+    // 核对模型版本和网络结构，两种优化方法对应不同的文件版本
+    int version = 0;
+    int valid = expect(fp, "MLP_MODEL") && read_integer(fp, &version) &&
+        (version == 1 || version == 2) &&
         expect(fp, "architecture") && read_integer(fp, &input) &&
         read_integer(fp, &hidden) && read_integer(fp, &output) &&
         input == DATA_PIXELS && output == DATA_CLASSES &&
@@ -234,7 +143,11 @@ int model_load(const char *path, ModelSnapshot *model, ModelMetadata *metadata)
         expect(fp, "activation") && expect(fp, "tanh") && expect(fp, "softmax") &&
         expect(fp, "preprocess") && expect(fp, "pixel_div_255") &&
         expect(fp, "loss") && expect(fp, "logits_lse_v1") &&
-        expect(fp, "optimizer") && expect(fp, "sgd") &&
+        // 第一版保存逐样本或小批量 SGD 模型，第二版还要读入动量系数
+        expect(fp, "optimizer") &&
+        ((version == 1 && expect(fp, "sgd")) ||
+         (version == 2 && expect(fp, "momentum") &&
+          double_field(fp, "momentum", &meta.momentum) && meta.momentum > 0.0)) &&
         // 按保存顺序读取训练配置、最佳轮次和验证结果
         integer_field(fp, "seed", &meta.seed) &&
         integer_field(fp, "batch_size", &meta.batch_size) &&
@@ -246,13 +159,12 @@ int model_load(const char *path, ModelSnapshot *model, ModelMetadata *metadata)
         double_field(fp, "validation_loss", &meta.validation_loss) &&
         integer_field(fp, "training_samples", &meta.training_samples) &&
         integer_field(fp, "validation_samples", &meta.validation_samples) &&
-        // 核对文件记录的参数个数与网络结构是否一致，再申请内存
+        // 按已检查过的网络结构申请内存，再核对文件中的参数个数
         valid_metadata(&meta) && integer_field(fp, "parameters", &count) &&
-        (size_t)count == parameter_count(hidden) && model_snapshot_create(&result, hidden);
-    // 按照备份时的排列顺序，逐个读入两层的权重和偏置
-    if(valid)
-        for(size_t i = 0; i < parameter_count(hidden); i++)
-            if(!read_double(fp, &result.storage[i])) { valid = 0; break; }
+        network_create(&result, input, hidden, output) && (size_t)count == parameter_count(&result);
+    // 将文件中的每个参数直接读到计算时使用的位置，不再另外保留一份转置矩阵
+    for(int i = 0; valid && i < count; i++)
+        valid = read_double(fp, &result.storage[memory_index((size_t)i, hidden)]);
     // 读完参数后必须有结束标记，标记后只允许出现空白字符
     char extra[128];
     valid = valid && expect(fp, "end") && token(fp, extra) == 0;
@@ -260,7 +172,7 @@ int model_load(const char *path, ModelSnapshot *model, ModelMetadata *metadata)
     // 文件不完整或内容有误时，释放本次读取申请的内存
     if(!valid)
     {
-        model_snapshot_release(&result);
+        network_release(&result);
         errno = EINVAL;
         return 0;
     }
@@ -296,48 +208,57 @@ static int same_metadata(const ModelMetadata *a, const ModelMetadata *b)
         a->patience == b->patience && a->seed == b->seed && a->batch_size == b->batch_size &&
         a->training_samples == b->training_samples && a->validation_samples == b->validation_samples &&
         a->learning_rate == b->learning_rate && a->min_delta == b->min_delta &&
-        a->validation_loss == b->validation_loss;
+        a->validation_loss == b->validation_loss && a->momentum == b->momentum;
 }
 
 // 把模型写入临时文件，读回核对无误后再替换原模型
-int model_save(const char *path, const ModelSnapshot *model, const ModelMetadata *meta)
+int model_save(const char *path, const Network *model, const ModelMetadata *meta)
 {
-    if(path == NULL || *path == '\0' || !valid_model(model) || !valid_metadata(meta)) return 0;
+    if(path == NULL || *path == '\0' || !network_valid(model) || model->inputs != DATA_PIXELS ||
+       model->outputs != DATA_CLASSES || !valid_metadata(meta)) return 0;
     // 在原文件名后加上临时后缀，检查路径是否被截断
     char temporary[MODEL_PATH_CAPACITY];
     int length = snprintf(temporary, sizeof(temporary), "%s.tmp", path);
     if(length < 0 || (size_t)length >= sizeof(temporary)) return 0;
     FILE *fp = open_exclusive(temporary);
     if(fp == NULL) return 0;
-    // 先写入网络结构和训练记录，浮点数用十六进制保存，便于精确读回
+    // 使用动量法时写入第二版格式，普通 SGD 仍沿用第一版
+    int uses_momentum = meta->momentum > 0.0;
     int valid = fprintf(fp,
-        "MLP_MODEL 1\narchitecture %d %d %d\nactivation tanh softmax\n"
-        "preprocess pixel_div_255\nloss logits_lse_v1\noptimizer sgd\n"
+        "MLP_MODEL %d\narchitecture %d %d %d\nactivation tanh softmax\n"
+        "preprocess pixel_div_255\nloss logits_lse_v1\noptimizer %s\n",
+        uses_momentum ? 2 : 1, DATA_PIXELS, model->hidden, DATA_CLASSES,
+        uses_momentum ? "momentum" : "sgd") >= 0;
+    // 动量系数单独写入，训练结束时的速度不参与模型预测
+    if(valid && uses_momentum) valid = fprintf(fp, "momentum %a\n", meta->momentum) >= 0;
+    // 写入训练配置和验证结果，浮点数用十六进制保存以便精确读回
+    valid = valid && fprintf(fp,
         "seed %d\nbatch_size %d\nmax_epochs %d\npatience %d\n"
         "learning_rate %a\nmin_delta %a\nbest_epoch %d\nvalidation_loss %a\n"
         "training_samples %d\nvalidation_samples %d\nparameters %zu\n",
-        DATA_PIXELS, model->hidden, DATA_CLASSES, meta->seed, meta->batch_size,
+        meta->seed, meta->batch_size,
         meta->max_epochs, meta->patience, meta->learning_rate, meta->min_delta,
         meta->best_epoch, meta->validation_loss, meta->training_samples,
-        meta->validation_samples, parameter_count(model->hidden)) >= 0;
+        meta->validation_samples, parameter_count(model)) >= 0;
     // 按两组权重、两组偏置的顺序逐个写入参数，最后写入结束标记
-    for(size_t i = 0; valid && i < parameter_count(model->hidden); i++)
-        valid = fprintf(fp, "%a\n", model->storage[i]) >= 0;
+    size_t count = parameter_count(model);
+    for(size_t i = 0; valid && i < count; i++)
+        valid = fprintf(fp, "%a\n", model->storage[memory_index(i, model->hidden)]) >= 0;
     if(valid) valid = fputs("end\n", fp) != EOF;
     // 有些写入错误要等到刷新缓冲区或关闭文件时才能发现
     if(fflush(fp) != 0) valid = 0;
     if(fclose(fp) != 0) valid = 0;
 
     // 重新打开临时文件，核对隐藏层大小、训练记录和每个参数的原始字节
-    ModelSnapshot verified = {0};
+    Network verified = {0};
     ModelMetadata verified_meta = {0};
     if(valid)
         valid = model_load(temporary, &verified, &verified_meta) &&
                 verified.hidden == model->hidden && same_metadata(meta, &verified_meta) &&
                 memcmp(model->storage, verified.storage,
-                       parameter_count(model->hidden) * sizeof(double)) == 0;
+                       parameter_count(model) * sizeof(double)) == 0;
     // 释放读回校验用的模型副本
-    model_snapshot_release(&verified);
+    network_release(&verified);
     // 只有写入和读回检查都成功，才用临时文件替换原模型
     if(valid)
     {
