@@ -2,6 +2,7 @@
 根据每轮的验证损失选出最佳模型，再用独立测试集计算识别准确率。*/
 #include "data.h"
 #include "mlp.h"
+#include "pixel.h"
 #include "train.h"
 #include "train_control.h"
 #include "model_io.h"
@@ -32,6 +33,9 @@ typedef struct {
     double min_delta;       // 参考损失减去本轮损失大于此值时，等待计数清零
     const char *model_dir;  // 存放各次训练结果的父目录
     int batch_size;         // 每批训练样本数
+    int seed, shuffle, xavier, validation_only;
+    double augmentation, final_ratio;
+    const char *evaluate;
 } Config;
 
 // 显示各个命令行选项的用法和默认值
@@ -48,8 +52,14 @@ static void print_usage(const char *program)
            "  --model-dir PATH      Model output parent (default: models)\n"
            "  --batch-size N        Examples per update, 1..10000 (default: 32)\n"
            "  --help                Show this help without training\n"
-           "Seed is fixed at 42. Stratified split: 80%% train / 20%% validation.\n"
-           "Mini-batch SGD uses file order and the actual size of the final batch. Final test uses the best validation model.\n",
+           "  --train-seed N        Separate training RNG (0 keeps the original stream)\n"
+           "  --shuffle 0|1         Shuffle training rows each epoch\n"
+           "  --xavier 0|1          Scale uniform bounds by fan-in and fan-out\n"
+           "  --augment A           Training-only affine strength, 0..2 (default 0)\n"
+           "  --final-ratio R       Cosine decay from base rate to R times it (0<R<=1)\n"
+           "  --validation-only 1   Exclude test data; write the best model once at exit\n"
+           "  --evaluate MODEL      Only evaluate a saved model on --test-dataset\n"
+           "Split seed 42, stratified 80/20. Default: file order and fixed rate.\n",
            program, MAX_HIDDEN, MAX_EPOCHS);
 }
 
@@ -79,7 +89,9 @@ static int parse_options(int argc, char **argv, Config *config)
     // 用选项在数组中的下标区分要设置的参数
     const char *names[] = {"--dataset", "--hidden", "--epochs",
                            "--learning-rate", "--test-dataset", "--patience",
-                           "--min-delta", "--model-dir", "--batch-size"};
+                           "--min-delta", "--model-dir", "--batch-size",
+                           "--train-seed", "--shuffle", "--xavier", "--validation-only",
+                           "--augment", "--final-ratio", "--evaluate"};
     // 用一个整数的不同位记录哪些选项已经出现过
     unsigned int seen = 0;
     // 跳过程序名，每次读取一个选项和它后面的值
@@ -163,6 +175,38 @@ static int parse_options(int argc, char **argv, Config *config)
             valid = parse_unsigned(value, MAX_BATCH_SIZE, &number) && number > 0;
             config->batch_size = (int)number;
             break;
+        case 9:
+            valid = parse_unsigned(value, INT_MAX, &number);
+            config->seed = (int)number;
+            break;
+        case 10:
+        case 11:
+        case 12:
+            valid = parse_unsigned(value, 1, &number);
+            if(option == 10) config->shuffle = (int)number;
+            if(option == 11) config->xavier = (int)number;
+            if(option == 12) config->validation_only = (int)number;
+            break;
+        case 13:
+        case 14:
+        {
+            char *end;
+            errno = 0;
+            double parsed = strtod(value, &end);
+            valid = errno != ERANGE && end != value && *end == '\0' && isfinite(parsed);
+            if(option == 13) {
+                valid = valid && parsed >= 0 && parsed <= 2;
+                config->augmentation = parsed;
+            } else {
+                valid = valid && parsed > 0 && parsed <= 1;
+                config->final_ratio = parsed;
+            }
+            break;
+        }
+        case 15:
+            valid = *value != '\0';
+            config->evaluate = value;
+            break;
         }
         if(!valid)
         {
@@ -170,6 +214,8 @@ static int parse_options(int argc, char **argv, Config *config)
             return 0;
         }
     }
+    // 独立评测只接受模型文件和可选的测试集路径，避免误传训练选项。
+    if(config->evaluate && (seen & ~((1u << 4) | (1u << 15)))) return 0;
     return 1;
 }
 
@@ -329,11 +375,37 @@ static int valid_network(const double *weight_in, const double *weight_mid,
 
 /*——————————————初始化网络和训练数据——————————————*/
 // 根据训练参数建立网络，每轮验证后保留验证损失最低的模型
+static int evaluate_file(const Config *config)
+{
+    ModelSnapshot model = {0};
+    ModelMetadata metadata = {0};
+    if(!model_load(config->evaluate, &model, &metadata)) {
+        fprintf(stderr, "Invalid model: %s\n", config->evaluate);
+        return 2;
+    }
+    double loss, accuracy;
+    int count = count_samples(config->test_path, NULL);
+    int evaluated = evaluate_dataset(config->test_path, model.weight_in, model.weight_mid,
+                                     model.bias_hid, model.bias_out, DATA_PIXELS, model.hidden,
+                                     DATA_CLASSES, NULL, count, &loss, &accuracy);
+    model_snapshot_release(&model);
+    if(count < 1 || evaluated != count) return 3;
+    return printf("Final test | samples=%d | test_loss=%.*g | test_accuracy=%.12f%%\n",
+                  evaluated, DBL_DECIMAL_DIG, loss, accuracy * 100.0) < 0 || fflush(stdout) ? 5 : 0;
+}
+
+static double rate_at(const Config *c, int epoch)
+{
+    if(c->epochs == 1 || c->final_ratio == 1.0) return c->learning_rate;
+    double x = 3.141592653589793 * (epoch-1) / (c->epochs-1);
+    return c->learning_rate * (c->final_ratio + (1-c->final_ratio)*(1+cos(x))/2);
+}
+
 int main(int argc, char **argv)
 {
     // 默认隐藏层有 32 个神经元，最多训练 10 轮，学习率为 0.01
     Config config = {DATA_DIRECTORY "train.csv", DATA_DIRECTORY "test.csv",
-                     32, 10, 0.01, 5, 0.0001, "models", 32};
+                     32, 10, 0.01, 5, 0.0001, "models", 32, .final_ratio = 1.0};
     // 只查看帮助时，显示用法后直接退出
     if(argc == 2 && strcmp(argv[1], "--help") == 0)
     {
@@ -347,11 +419,12 @@ int main(int argc, char **argv)
         return 2;
     }
     // 统计原训练集各类别的样本数，供分层抽样使用
+    if(config.evaluate) return evaluate_file(&config);
     int class_counts[DATA_CLASSES] = {0};
     int expected_samples = count_samples(config.data_path, class_counts);
     if(expected_samples < 0) return 2;
     // 先检查测试文件并记录样本数，训练结束后再计算测试结果
-    int test_samples = count_samples(config.test_path, NULL);
+    int test_samples = config.validation_only ? 0 : count_samples(config.test_path, NULL);
     if(test_samples < 0) return 2;
 
     // 将指针置空，便于申请内存失败时统一释放
@@ -360,6 +433,8 @@ int main(int argc, char **argv)
     // 单独备份最佳模型，避免后续更新覆盖这一轮的参数
     ModelSnapshot best_model = {0};
     TrainControl control = {0};
+    PixelRun run = {0};
+    ModelMetadata selected = {0};
     char model_path[MODEL_PATH_CAPACITY] = {0};
     // 每条原始样本各有一个训练标记和一个验证标记
     unsigned char *training = malloc((size_t)expected_samples);
@@ -383,6 +458,7 @@ int main(int argc, char **argv)
     // 从原训练集总数中扣除验证样本数，得到每轮实际参与训练的样本数
     int training_samples = expected_samples - validation_samples;
     // 为两层权重和偏置分配内存，随机初始化权重并将偏置清零
+    if(config.seed) srand((unsigned)config.seed);
     if(!init_network(&weight_in, &weight_mid, &bias_hid, &bias_out,
                      DATA_PIXELS, config.hidden, DATA_CLASSES))
     {
@@ -390,6 +466,19 @@ int main(int argc, char **argv)
         goto cleanup;
     }
     // 检查初始参数，避免异常值传入前向传播
+    if(config.xavier) {
+        double a = sqrt(6.0 / (DATA_PIXELS + config.hidden)) / 0.1;
+        double b = sqrt(6.0 / (DATA_CLASSES + config.hidden)) / 0.1;
+        for(int i = 0; i < DATA_PIXELS * config.hidden; i++) weight_in[i] *= a;
+        for(int i = 0; i < DATA_CLASSES * config.hidden; i++) weight_mid[i] *= b;
+    }
+    int seed = config.seed ? config.seed : 42;
+    if(!pixel_open(&run, config.data_path, training, expected_samples, config.hidden,
+                   config.batch_size, 0.0, seed, weight_in) ||
+       run.n_train != training_samples || run.n_val != validation_samples) {
+        fprintf(stderr, "Could not preload training / validation data.\n");
+        goto cleanup;
+    }
     if(!valid_network(weight_in, weight_mid, bias_hid, bias_out, config.hidden))
     {
         fprintf(stderr, "Non-finite initial model parameters.\n");
@@ -412,7 +501,7 @@ int main(int argc, char **argv)
     // 输出网络结构、各数据集的样本数和本次训练使用的参数
     if(printf("MLP %d -> %d -> %d | tanh / Softmax / cross entropy\n"
               "Dataset: %s\nTrain: %d | validation: %d | test: %d\n"
-              "SGD batch_size=%d | file order | seed=42\n"
+              "SGD batch_size=%d\n"
               "Max epochs: %d | learning_rate=%.*g\n"
               "Patience: %d | min_delta=%.*g | model: %s\n",
               DATA_PIXELS, config.hidden, DATA_CLASSES, config.data_path,
@@ -422,17 +511,18 @@ int main(int argc, char **argv)
         goto output_error;
 
     /*——————————————逐轮训练和验证——————————————*/
+    if(printf("Split id=%016llx | train_seed=%d | shuffle=%d | xavier=%d | augment=%g | final_ratio=%g\n",
+              (unsigned long long)run.split_id, config.seed, config.shuffle, config.xavier,
+              config.augmentation, config.final_ratio) < 0) goto output_error;
     for(int epoch = 1; epoch <= config.epochs; epoch++)
     {
         // 先把本轮损失设为无效值，便于发现训练中途退出的情况
         double mean_loss = NAN;
-        // 只统计本轮训练函数的耗时，包含读样本和更新参数，不含验证、保存模型和测试
+        // 只统计本轮训练函数的耗时，包含从缓存取样、增强及更新参数，不含验证、保存模型和测试
+        double rate = rate_at(&config, epoch);
         clock_t training_started = clock();
-        // 每批按实际样本数取平均梯度，最后一批未凑满时也要更新参数
-        int samples = train_epoch_selected(config.data_path, weight_in, weight_mid,
-                                           bias_hid, bias_out, DATA_PIXELS, config.hidden,
-                                           DATA_CLASSES, config.batch_size, config.learning_rate, &mean_loss,
-                                           training, expected_samples);
+        int samples = pixel_epoch(&run, weight_in, weight_mid, bias_hid, bias_out,
+                                  config.shuffle, config.augmentation, rate, &mean_loss);
         clock_t training_finished = clock();
         if(training_started == (clock_t)-1 || training_finished == (clock_t)-1 ||
            training_finished < training_started)
@@ -452,11 +542,8 @@ int main(int argc, char **argv)
         }
         // 固定本轮训练结束时的参数，只对验证样本做前向传播
         double validation_loss = NAN, validation_accuracy = NAN;
-        int evaluated = evaluate_dataset(config.data_path, weight_in, weight_mid,
-                                          bias_hid, bias_out, DATA_PIXELS, config.hidden,
-                                          DATA_CLASSES, validation, expected_samples,
-                                          &validation_loss, &validation_accuracy);
-        // 核对验证样本数和平均损失，准确率应在 0 到 1 之间
+        int evaluated = pixel_validate(&run, weight_mid, bias_hid, bias_out,
+                                      &validation_loss, &validation_accuracy);
         if(evaluated != validation_samples || !isfinite(validation_loss) ||
            validation_loss < 0.0 || !isfinite(validation_accuracy) ||
            validation_accuracy < 0.0 || validation_accuracy > 1.0)
@@ -477,27 +564,28 @@ int main(int argc, char **argv)
             // 记录最佳轮次和对应的训练配置，方便读回模型时核对
             ModelMetadata metadata = {
                 .best_epoch = control.best_epoch, .max_epochs = config.epochs,
-                .patience = config.patience, .seed = 42, .batch_size = config.batch_size,
+                .patience = config.patience, .seed = seed, .batch_size = config.batch_size,
                 .training_samples = training_samples, .validation_samples = validation_samples,
                 .learning_rate = config.learning_rate, .min_delta = config.min_delta,
                 .validation_loss = validation_loss
             };
             // 先将权重和偏置复制到内存中的备份，再连同训练记录一起写入文件
             if(!model_snapshot_capture(&best_model, weight_in, weight_mid, bias_hid, bias_out) ||
-               !model_save(model_path, &best_model, &metadata))
+               (!config.validation_only && !model_save(model_path, &best_model, &metadata)))
             {
                 fprintf(stderr, "Could not save best model after epoch %d. Run failed; "
                                 "any previous valid model file is retained.\n", epoch);
                 exit_code = 5;
                 goto cleanup;
             }
+            selected = metadata;
         }
         // 训练损失取各样本所在批次更新前的损失均值，验证损失统一使用轮末参数计算
         if(printf("Epoch %d/%d | online_train_loss=%.*g | validation_loss=%.*g | "
-                  "validation_accuracy=%.12f%% | best_epoch=%d | no_progress=%d | train_seconds=%.6f\n",
+                  "validation_accuracy=%.12f%% | best_epoch=%d | no_progress=%d | train_seconds=%.6f | rate=%.12g\n",
                   epoch, config.epochs,
                   DBL_DECIMAL_DIG, mean_loss, DBL_DECIMAL_DIG, validation_loss,
-                  validation_accuracy * 100.0, control.best_epoch, control.bad_epochs, training_seconds) < 0 ||
+                  validation_accuracy * 100.0, control.best_epoch, control.bad_epochs, training_seconds, rate) < 0 ||
            fflush(stdout) != 0)
             goto output_error;
         // 达到最大轮数或满足提前停止条件时，结束训练
@@ -505,6 +593,11 @@ int main(int argc, char **argv)
     }
     /*——————————————测试最佳模型——————————————*/
     // 最后一轮的验证损失可能更高，测试前先恢复最佳轮次的权重和偏置
+    if(config.validation_only && !model_save(model_path, &best_model, &selected)) {
+        fprintf(stderr, "Cannot save validation checkpoint.\n");
+        exit_code = 5;
+        goto cleanup;
+    }
     if(control.best_epoch == 0 ||
        !model_snapshot_restore(&best_model, weight_in, weight_mid, bias_hid, bias_out))
     {
@@ -519,6 +612,7 @@ int main(int argc, char **argv)
        fflush(stdout) != 0)
         goto output_error;
     // 用恢复的模型在完整的独立测试集上评估一次
+    if(config.validation_only) { exit_code = 0; goto cleanup; }
     double test_loss = NAN, test_accuracy = NAN;
     int evaluated = evaluate_dataset(config.test_path, weight_in, weight_mid,
                                       bias_hid, bias_out, DATA_PIXELS, config.hidden,
@@ -546,6 +640,7 @@ output_error:
     exit_code = 5;
 // 释放模型备份、网络参数和两组样本标记
 cleanup:
+    pixel_close(&run);
     model_snapshot_release(&best_model);
     free(weight_in);
     free(weight_mid);
