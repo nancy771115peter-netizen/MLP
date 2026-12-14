@@ -6,7 +6,7 @@
 
 // 每行先存放类别编号，再按顺序存放一幅汉字图像的像素值
 #define DATA_PIXELS      1024    // 每幅图像有 32 行、32 列，共 1024 个像素
-#define DATA_CSV_COLUMNS 1025    // 类别编号占一列，其余各列存放像素值
+#define DATA_CSV_COLUMNS 1025    // 首列为类别编号，后面 1024 列为像素值
 #define DATA_CLASSES       40    // 汉字类别编号从 0 到 39
 #define DATA_PIXEL_MAX  255.0    // 归一化前的像素最大值
 #define DATA_LINE_MAX    8192    // 一行数据的缓冲区大小，包含字符串结束符
@@ -23,7 +23,7 @@ FILE *open_data(const char *path);
 // 关闭数据文件，传入空指针时直接返回
 void close_data(FILE *fp);
 
-// 跳过空行，检查类别编号和全部像素值，整行正确后才写入结果
+// 跳过空行，只有整行通过检查才写入类别编号和像素数组，遇到错误时保留原值
 // 每个像素值除以 255，得到 0 到 1 之间的数值
 int read_sample(FILE *fp, int *label, double pixels[DATA_PIXELS]);
 
