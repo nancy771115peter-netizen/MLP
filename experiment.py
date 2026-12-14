@@ -12,7 +12,7 @@ import tarfile
 from time import perf_counter
 
 ROOT = Path(__file__).resolve().parent
-SOURCES = ("main.c", "mlp.c", "data.c", "train.c", "train_control.c", "model_io.c")
+SOURCES = ("main.c", "mlp.c", "data.c", "train.c", "train_control.c", "model_io.c", "pixel.c")
 EPOCH_COUNT = 20
 SEED = 42
 # 隐藏层规模和学习率两组实验共用同一组基准结果，隐藏层有 32 个神经元，学习率为 0.01
@@ -50,7 +50,7 @@ def capture(command):
 def compile_program(source_dir, executable, sources=SOURCES):
     executable.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
-        ["gcc", "-std=c11", "-O3", "-Wall", "-Wextra", "-Wpedantic",
+        ["gcc", "-std=c11", "-O3", "-march=native", "-ffp-contract=off", "-fno-math-errno", "-Wall", "-Wextra", "-Wpedantic",
          *sources, "-lm", "-o", str(executable)],
         cwd=source_dir, check=True,
     )

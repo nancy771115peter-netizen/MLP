@@ -200,15 +200,13 @@ void calculate_hidden_delta(
     double *delta_curr,     // 存放当前层的误差信号
     int size_curr, int size_next)
 {
-    for(int i = 0; i < size_curr; i++)
-    {
-        delta_curr[i] = 0.0;
-        // 沿权重矩阵的同一列取值，累加下一层各神经元传回的误差
-        for(int j = 0; j < size_next; j++)
+    // 按输出节点顺序累加，内层连续读取同一行，保持各项相加顺序。
+    for(int i = 0; i < size_curr; i++) delta_curr[i] = 0.0;
+    for(int j = 0; j < size_next; j++)
+        for(int i = 0; i < size_curr; i++)
             delta_curr[i] += weight_next[j * size_curr + i] * delta_next[j];
-        // 双曲正切函数的导数等于 1 减去激活值的平方
-        delta_curr[i] *= (1.0 - stim_curr[i] * stim_curr[i]);
-    }
+    for(int i = 0; i < size_curr; i++)
+        delta_curr[i] *= 1.0 - stim_curr[i] * stim_curr[i];
 }
 
 // 根据同一次前向传播的结果，分别计算两层的权重梯度和偏置梯度
