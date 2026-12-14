@@ -1,6 +1,5 @@
-/* 主程序（逐样本SGD）：参数解析 → 数据预检 → 分层划分 → 初始化 → 逐轮训练和验证 → 恢复并测试最佳模型。
- * 默认数据路径相对于项目根目录。用户也可指定训练集和测试集路径。
- * MAX_HIDDEN、MAX_EPOCHS 是命令行允许的资源上限，不是网络的数学限制。 */
+/*本文件用逐样本随机梯度下降训练单隐藏层网络，
+根据每轮的验证损失选出最佳模型，再用独立测试集计算识别准确率。*/
 #include "data.h"
 #include "mlp.h"
 #include "train.h"
@@ -16,25 +15,24 @@
 #include <string.h>
 #include <time.h>
 
+// 默认从项目根目录下的数据文件夹中读取样本
 #define DATA_DIRECTORY "dataset/"
 #define MAX_HIDDEN MODEL_MAX_HIDDEN
 #define MAX_EPOCHS 10000
-//本版本运行配置；种子固定为 42、批次固定为1，二者不放入可选参数
+/*——————————————训练参数设置——————————————*/
+// 保存数据文件路径、网络大小和训练参数
 typedef struct {
-    const char *data_path;  // 原训练 CSV 的路径；程序还会从中划出验证成员
-    const char *test_path;  // 独立测试 CSV 的路径，只在训练全部结束后评估模型
-    int hidden; // 隐藏层神经元数量，即网络结构中的 H
-    int epochs; // 训练轮数上限，可能因提前停止而少于此值
-    double learning_rate; // 梯度下降学习率
-    int patience;          // 0 disables early stopping
-    double min_delta;      // absolute significant validation Loss improvement
-    const char *model_dir; // parent for a unique per-run model directory
+    const char *data_path;  // 原训练集的文件路径，验证样本也从中选取
+    const char *test_path;  // 独立测试集的文件路径
+    int hidden;             // 隐藏层神经元个数
+    int epochs;             // 最多训练的轮数
+    double learning_rate;   // 更新权重和偏置时使用的学习率
+    int patience;           // 允许连续未达标的轮数，设为 0 时关闭提前停止
+    double min_delta;       // 验证损失相对参考值的降幅超过此值时，等待轮数清零
+    const char *model_dir;  // 存放各次训练结果的父目录
 } Config;
 
-/*
- * 输出命令行用法和默认值，不读取数据、不初始化或训练网络。
- * 参数 program 是 argv[0]，用于在提示中显示实际的程序名；无返回值。
- */
+// 显示各个命令行选项的用法和默认值
 static void print_usage(const char *program)
 {
     printf("Usage: %s [options]\n"
@@ -52,85 +50,77 @@ static void print_usage(const char *program)
            program, MAX_HIDDEN, MAX_EPOCHS);
 }
 
-/*
- * 辅助解析命令行中的非负整数配置，例如隐藏层数量和训练轮数。
- * 要求 text 只包含十进制数字，转换结果不得超过 limit。
- * 成功返回 1 并写入 *value；失败返回 0，不修改 *value。
- */
+// 将表示非负整数的字符串转换成数值
 static int parse_unsigned(const char *text, unsigned long limit,unsigned long *value)
 {
-    // 先拒绝空字符串，再逐字符检查；不接受负号、加号、小数或前后空白
+    // 先排除空字符串，再逐个检查字符是否都是十进制数字
     if(*text == '\0')
         return 0;
     for(const char *p = text; *p != '\0'; p++)
         if(*p < '0' || *p > '9')
             return 0;
-    // 清除上次调用留下的错误码；end 接收转换停止的位置，ERANGE 表示数值超出类型范围
+    // 清除上一次转换留下的错误标志，便于判断这次转换是否溢出
     errno = 0;
     char *end;
     unsigned long parsed = strtoul(text, &end, 10);
+    // 检查整个字符串是否都已转换，并限制参数的最大值
     if(errno == ERANGE || *end != '\0' || parsed > limit)
         return 0;
-    // 所有检查通过后才提交结果，防止误用半成品
     *value = parsed;
     return 1;
 }
 
-/*
- * 把命令行中的“选项 值”写入已有默认值的 Config。
- * argc/argv 来自 main，config 是输入输出配置；未出现的选项保持默认值。
- * 返回 1 表示全部合法，返回 0 表示未知、重复、缺值或数值非法，并向标准错误输出原因。
- */
+// 读取命令行中指定的参数，其余参数沿用默认值
 static int parse_options(int argc, char **argv, Config *config)
 {
-    // 选项数组的下标对应下面 switch 的分支编号。
+    // 用选项在数组中的下标区分要设置的参数
     const char *names[] = {"--dataset", "--hidden", "--epochs",
                            "--learning-rate", "--test-dataset", "--patience",
                            "--min-delta", "--model-dir"};
-    // 用位集合记录已经出现的选项：第 k 位为 1 表示第 k 个选项已经设置。
+    // 用一个整数的不同位记录哪些选项已经出现过
     unsigned int seen = 0;
-    // 跳过程序名，从 argv[1] 开始，每次同时消费一个选项和紧随其后的值。
+    // 跳过程序名，每次读取一个选项和它后面的值
     for(int i = 1; i < argc; i += 2)
     {
-        // 线性查找选项名；找不到时下标恰好等于数组长度。
         int option = 0;
         while(option < (int)ARRAY_SIZE(names) && strcmp(argv[i], names[option]) != 0)
             option++;
+        // 找不到选项名，或选项后面缺少参数值时，结束解析
         if(option == (int)ARRAY_SIZE(names) || i + 1 >= argc)
         {
             fprintf(stderr, "Unknown option or missing value: %s\n", argv[i]);
             return 0;
         }
-        // 为本选项生成单独的位掩码，拒绝同一个选项被重复设置。
+        // 把 1 左移到当前选项对应的位置，检查这一位是否已置为 1
         unsigned int flag = 1u << (unsigned int)option;
         if((seen & flag) != 0)
         {
             fprintf(stderr, "Duplicate option: %s\n", argv[i]);
             return 0;
         }
+        // 记下本次选项，同时保留其他选项的标记
         seen |= flag;
-        // 取出选项值；number 暂存整数，valid 统一记录各分支的检查结果。
         const char *value = argv[i + 1];
         unsigned long number = 0;
         int valid = 1;
         switch(option)
         {
-        // 原训练文件路径只要求非空，文件是否存在及内容是否合法稍后统一预检。
+        // 先检查训练文件的路径是否为空，稍后再打开文件检查数据
         case 0:
             valid = *value != '\0';
             config->data_path = value;
             break;
-        // 隐藏层宽度必须是上限以内的正整数；限制后转换成 int 是安全的。
+        // 隐藏层至少要有一个神经元
         case 1:
             valid = parse_unsigned(value, MAX_HIDDEN, &number) && number > 0;
             config->hidden = (int)number;
             break;
-        // 训练轮数同样要求为上限以内的正整数。
+        // 训练轮数必须是规定范围内的正整数
         case 2:
             valid = parse_unsigned(value, MAX_EPOCHS, &number) && number > 0;
             config->epochs = (int)number;
             break;
-        // 学习率允许小数或科学计数法，但拒绝无穷、NaN、非正数和转换范围错误。
+        // 学习率允许用小数或科学计数法表示，转换后必须是有限正数
         case 3:
         {
             errno = 0;
@@ -140,15 +130,17 @@ static int parse_options(int argc, char **argv, Config *config)
                     isfinite(config->learning_rate) && config->learning_rate > 0.0;
             break;
         }
-        // 测试文件路径独立保存，不能把测试数据追加到训练 CSV 中。
+        // 单独保存测试集路径，训练和验证都从原训练集读取样本
         case 4:
             valid = *value != '\0';
             config->test_path = value;
             break;
+        // 允许将等待轮数设为 0，此时训练到规定的最大轮数
         case 5:
             valid = parse_unsigned(value, MAX_EPOCHS, &number);
             config->patience = (int)number;
             break;
+        // 最小改善量可以为 0，此时验证损失只要下降就重新计数
         case 6:
         {
             errno = 0;
@@ -158,6 +150,7 @@ static int parse_options(int argc, char **argv, Config *config)
                     isfinite(config->min_delta) && config->min_delta >= 0.0;
             break;
         }
+        // 各次训练的模型都保存在这个目录下的独立子目录中
         case 7:
             valid = *value != '\0';
             config->model_dir = value;
@@ -173,24 +166,19 @@ static int parse_options(int argc, char **argv, Config *config)
 }
 
 
-/*
- * 使用正式 CSV 解析器完整预检数据，同时统计有效样本数。
- * path 为文件路径；class_counts 若非空，必须指向已清零的 40 个计数器，函数累加各类别数量。
- * 成功返回正样本数；打不开、坏行、空文件或样本数溢出时返回 -1。
- * 该函数只读取和校验数据，不调用前向、反向或任何参数更新。
- */
+/*——————————————检查数据和划分样本——————————————*/
+// 逐条检查数据并统计样本总数，划分训练集时还要统计各类样本数
 static int count_samples(const char *path, int *class_counts)
 {
-    // 以只读方式打开 CSV；打开失败立即返回，不进入后续读取循环。
     FILE *fp = open_data(path);
     if(fp == NULL)
         return -1;
     double pixels[DATA_PIXELS];
     int label, count = 0, status;
-    // 每次读一条完整有效样本；read_sample 已检查标签、1024 个像素及归一化。
+    // 沿用训练时的读取方法，检查每条样本的类别和像素值
     while((status = read_sample(fp, &label, pixels)) == DATA_OK)
     {
-        // 计数器使用 int，必须在加一前检查上限。
+        // 样本数加一前先检查是否会溢出
         if(count == INT_MAX)
         {
             fprintf(stderr, "Too many training samples.\n");
@@ -198,15 +186,17 @@ static int count_samples(const char *path, int *class_counts)
             return -1;
         }
         count++;
+        // 划分验证集要用到各类样本数，检查测试集时只需统计总数
         if(class_counts != NULL) class_counts[label]++;
     }
     close_data(fp);
-    // 正常文件末尾与格式/读取失败要分别处理，不能把坏行当作提前读完。
+    // 读到错误数据时，即使前面已有有效样本，也要报告读取失败
     if(status == DATA_ERR)
     {
         fprintf(stderr, "Invalid CSV or read error after %d valid samples.\n", count);
         return -1;
     }
+    // 空文件无法用于训练或评估
     if(count == 0)
     {
         fprintf(stderr, "The dataset is empty: %s\n", path);
@@ -216,94 +206,88 @@ static int count_samples(const char *path, int *class_counts)
 }
 
 
-/*
- * 在整数区间 [0, bound) 中生成等概率伪随机数，供类内洗牌使用。
- * 调用者保证 bound 为正数；不在这里重新设置种子，随机状态由 main 的 srand 控制。
- * 用多个 rand 结果扩展取值范围，再做拒绝采样，避免直接取模造成概率偏差。
- */
+// 从 0 到给定上限减 1 的整数中等概率抽取一个下标
 static int random_below(int bound)
 {
     uintmax_t value, range;
-    // 把每个 rand 结果看成 base 进制的一位；uintmax_t 用于容纳扩展后的整数。
+    // 把一次随机取值看作一位，取值的种数就是进制的基数
     uintmax_t base = (uintmax_t)RAND_MAX + 1;
     do
     {
-        // 每次尝试从零构造随机整数，并同步维护其可能取值总数 range。
         value = 0;
         range = 1;
         do
         {
-            // 追加一个随机“数位”，直到可生成的范围至少覆盖 bound。
+            // 一次取值的范围不够时，再拼入一位随机数
             value = value * base + (uintmax_t)rand();
             range *= base;
         } while(range < (uintmax_t)bound);
-    // 丢弃末尾不足 bound 个数的一小段，使保留范围能被 bound 整除。
+    // 舍去末尾不足一组的数，使取余后每个下标出现的机会相同
     } while(value >= range - range % (uintmax_t)bound);
     return (int)(value % (uintmax_t)bound);
 }
 
 
-/*
- * 从原训练 CSV 分层选出固定的验证成员，不改写或重新排列原文件。
- * path/samples/counts 分别来自预检的路径、总数、40 类样本数；两组输出数组长度都为 samples。
- * training[k]=1 表示第 k 条样本用于训练，validation[k]=1 表示用于验证，两者互补。
- * 成功返回验证样本总数 floor(samples/5)，内存/读取错误或无法满足划分约束时返回 -1。
- */
+// 按汉字类别分层抽取验证样本，其余样本用于训练
 static int make_split(const char *path, int samples, const int *counts,
                       unsigned char *training, unsigned char *validation)
 {
-    // quotas 记录每类验证配额；remainders 记录除以 5 的余数，用来分配舍入产生的缺额。
+    // 记录每类分到的验证名额和除以 5 后的余数
     int quotas[DATA_CLASSES], remainders[DATA_CLASSES];
-    // offsets 给出各类在索引数组中的半开区间，cursor 指向每类尚未填写的位置。
+    // 各类样本编号分段存放，分别记录每段的起点和下一个写入位置
     int offsets[DATA_CLASSES + 1] = {0}, cursor[DATA_CLASSES];
-    // 总验证数取总样本数的五分之一向下取整；先检查是否非空及索引数组字节数能否表示。
+    // 验证集总数取原训练集样本数的五分之一，舍去小数部分
     int wanted = samples / 5, allocated = 0;
+    // 验证集至少要有一条样本，存放编号所需的字节数也不能溢出
     if(wanted == 0 || (size_t)samples > SIZE_MAX / sizeof(int)) return -1;
-    // 第一步：每类先分配 floor(类别样本数/5) 个验证名额，同时用前缀和建立类别区间。
+    // 每类先取五分之一作为验证样本，余下的名额再统一分配
     for(int c = 0; c < DATA_CLASSES; c++)
     {
         quotas[c] = counts[c] / 5;
         remainders[c] = counts[c] % 5;
         allocated += quotas[c];
+        // 把这一类的样本数加到起点上，就得到下一类的起点
         offsets[c + 1] = offsets[c] + counts[c];
         cursor[c] = offsets[c];
     }
-    // 第二步：按照最大余数法补齐总名额；并列时优先类别编号较小者。
+    // 各类分别取整后，按余数从大到小补足验证集总数
     while(allocated < wanted)
     {
-        // 只允许给仍能保留至少一条训练样本的类别再分配一个验证名额。
         int best = -1;
+        // 每类至少留一条训练样本，余数相同时优先选编号较小的类别
         for(int c = 0; c < DATA_CLASSES; c++)
             if(remainders[c] >= 0 && quotas[c] + 1 < counts[c] &&
                (best < 0 || remainders[c] > remainders[best])) best = c;
+        // 没有符合条件的类别时，无法再补足验证名额
         if(best < 0) return -1;
         quotas[best]++;
-        // 本轮舍入最多给每类追加一个名额，设为 -1 后不再重复选择该类。
+        // 余数改为负数，避免同一类别重复获得额外名额
         remainders[best] = -1;
         allocated++;
     }
-    // 第三步：索引数组只保存原文件中的样本编号，不存放整套像素，节省内存。
+    // 只保存样本在原文件中的编号，省去复制整套图像所需的内存
     int *indices = malloc((size_t)samples * sizeof(int));
     if(indices == NULL) return -1;
     FILE *fp = open_data(path);
     if(fp == NULL) { free(indices); return -1; }
-    // 重新扫描文件，把每条样本的原始编号放入其类别区间。
     int label, rows = 0, status;
     double pixels[DATA_PIXELS];
+    // 重新读取原训练集，把每条样本的编号放入所属类别的区间
     while((status = read_sample(fp, &label, pixels)) == DATA_OK)
     {
-        // 防止预检后文件长度或类别数量改变，导致写出索引数组边界。
+        // 若文件中的样本总数或某类样本数比原来多，及时停下以免越界
         if(rows == samples || cursor[label] >= offsets[label + 1]) break;
         indices[cursor[label]++] = rows++;
     }
     close_data(fp);
+    // 核对是否正常读完文件，以及样本总数是否与先前的统计一致
     if(status != DATA_EOF || rows != samples) { free(indices); return -1; }
-    // 第四步：先把所有样本标为训练成员；抽中验证成员时再同时修改两个掩码。
+    // 先把所有样本标为训练样本，抽中后再改为验证样本
     memset(training, 1, (size_t)samples);
     memset(validation, 0, (size_t)samples);
     for(int c = 0; c < DATA_CLASSES; c++)
     {
-        // 第五步：对当前类别索引做 Fisher–Yates 洗牌，从末尾向前随机交换。
+        // 在同一类别内从后往前交换编号，每次从尚未排好的位置中随机选一个
         for(int j = counts[c] - 1; j > 0; j--)
         {
             int a = offsets[c] + j;
@@ -312,24 +296,21 @@ static int make_split(const char *path, int samples, const int *counts,
             indices[a] = indices[b];
             indices[b] = temporary;
         }
-        // 取该类洗牌后的前 quotas[c] 个编号作为验证成员；训练遍历顺序仍是原文件顺序。
+        // 按本类的验证名额从打乱后的编号中依次取样，训练时仍按原文件顺序读取
         for(int j = 0; j < quotas[c]; j++)
         {
             int row = indices[offsets[c] + j];
+            // 同一条样本只能参与训练或验证中的一项
             training[row] = 0;
             validation[row] = 1;
         }
     }
-    // 输出仅需保留两个成员掩码，临时索引用完立即释放。
+    // 后续各轮只需查看两组标记，临时存放的样本编号可以释放
     free(indices);
     return wanted;
 }
 
-/*
- * 检查模型的四组参数是否全部为有限数，不修改参数。
- * 权重数组形状分别为 [hidden,1024]、[40,hidden]，偏置长度为 hidden 和 40。
- * hidden 已通过配置校验；返回 1 表示全部有效，0 表示空指针或出现 NaN/无穷。
- */
+// 检查两组权重和两组偏置是否都是有限数
 static int valid_network(const double *weight_in, const double *weight_mid,
                          const double *bias_hid, const double *bias_out, int hidden)
 {
@@ -338,54 +319,52 @@ static int valid_network(const double *weight_in, const double *weight_mid,
            finite_array(bias_hid, hidden) && finite_array(bias_out, DATA_CLASSES);
 }
 
-/*
- * 程序入口，负责组织流程，网络计算委托给 mlp 和 train 模块。
- * 运行顺序：解析配置、预检两套 CSV、一次固定划分、初始化、逐轮训练与验证、最后测试一次。
- * 返回码：0 成功；2 参数/数据预检失败；3 分配、划分、训练或评估失败；5 输出或模型保存失败。
- * 所有已经申请的模型和掩码最终都进入 cleanup 释放；训练失败不尝试恢复部分更新模型。
- */
+/*——————————————初始化网络和训练数据——————————————*/
+// 根据训练参数建立网络，每轮验证后保留验证损失最低的模型
 int main(int argc, char **argv)
 {
-    // 设置默认文件路径、隐藏层 32、训练 10 轮、学习率 0.01。
+    // 默认隐藏层有 32 个神经元，最多训练 10 轮，学习率为 0.01
     Config config = {DATA_DIRECTORY "train.csv", DATA_DIRECTORY "test.csv",
                      32, 10, 0.01, 5, 0.0001, "models"};
-    // 单独请求帮助时直接输出用法并退出，不打开数据文件，更不会开始训练。
+    // 只查看帮助时，显示用法后直接退出
     if(argc == 2 && strcmp(argv[1], "--help") == 0)
     {
         print_usage(argv[0]);
         return fflush(stdout) == 0 && !ferror(stdout) ? 0 : 5;
     }
-    // 读取用户覆盖的配置；遇到非法选项或数值，返回参数错误。
+    // 用命令行中指定的值替换相应的默认值
     if(!parse_options(argc, argv, &config))
     {
         fprintf(stderr, "Use --help for the available options.\n");
         return 2;
     }
-    // 完整检查原训练和测试文件；只统计数据，不计算测试指标。
+    // 统计原训练集各类别的样本数，供分层抽样使用
     int class_counts[DATA_CLASSES] = {0};
     int expected_samples = count_samples(config.data_path, class_counts);
     if(expected_samples < 0) return 2;
+    // 先检查测试文件并记录样本数，训练结束后再计算测试结果
     int test_samples = count_samples(config.test_path, NULL);
     if(test_samples < 0) return 2;
 
-    // 模型指针先置空，使任何初始化失败路径都能安全调用 free。
+    // 将指针置空，便于申请内存失败时统一释放
     double *weight_in = NULL, *weight_mid = NULL;
     double *bias_hid = NULL, *bias_out = NULL;
+    // 单独备份最佳模型，避免后续更新覆盖这一轮的参数
     ModelSnapshot best_model = {0};
     TrainControl control = {0};
     char model_path[MODEL_PATH_CAPACITY] = {0};
-    // 为每条原训练样本保存一个训练标志和一个验证标志，长度使用原文件总样本数。
+    // 每条原始样本各有一个训练标记和一个验证标记
     unsigned char *training = malloc((size_t)expected_samples);
     unsigned char *validation = malloc((size_t)expected_samples);
     int exit_code = 3;
-    // 直接固定种子一次，先供分层抽样使用，再供权重初始化使用；轮次中不重新设种子。
+    // 只设置一次随机种子，先用于分层抽样，再用于初始化权重
     srand(42);
     if(training == NULL || validation == NULL)
     {
         fprintf(stderr, "Could not allocate split membership arrays.\n");
         goto cleanup;
     }
-    // 只在进入训练循环前划分一次，后续各轮使用同一组训练/验证成员。
+    // 训练前划分一次，保证各轮都用同一批验证样本
     int validation_samples = make_split(config.data_path, expected_samples,
                                         class_counts, training, validation);
     if(validation_samples <= 0)
@@ -393,34 +372,36 @@ int main(int argc, char **argv)
         fprintf(stderr, "Could not create the stratified validation split.\n");
         goto cleanup;
     }
+    // 从原训练集总数中扣除验证样本数，得到每轮实际参与训练的样本数
     int training_samples = expected_samples - validation_samples;
-    // 申请并初始化两组权重和两组偏置；维度固定为 1024 → hidden → 40。
+    // 为两层权重和偏置分配内存，随机初始化权重并将偏置清零
     if(!init_network(&weight_in, &weight_mid, &bias_hid, &bias_out,
                      DATA_PIXELS, config.hidden, DATA_CLASSES))
     {
         fprintf(stderr, "Could not allocate the network.\n");
         goto cleanup;
     }
-    // 初始化后立即检查参数，避免无效模型进入训练。
+    // 检查初始参数，避免异常值传入前向传播
     if(!valid_network(weight_in, weight_mid, bias_hid, bias_out, config.hidden))
     {
         fprintf(stderr, "Non-finite initial model parameters.\n");
         goto cleanup;
     }
-    /* Allocate and reserve all bookkeeping before entering training. */
+    // 初始化提前停止所需的计数，并为最佳模型申请备份空间
     if(!train_control_init(&control, config.epochs, config.patience, config.min_delta) ||
        !model_snapshot_create(&best_model, config.hidden))
     {
         fprintf(stderr, "Could not initialize training control or model backup.\n");
         goto cleanup;
     }
+    // 为本次训练新建目录，避免覆盖以前保存的模型
     if(!model_create_run(config.model_dir, model_path, sizeof(model_path)))
     {
         fprintf(stderr, "Could not reserve a unique model output in: %s\n", config.model_dir);
         exit_code = 5;
         goto cleanup;
     }
-    // 输出实际配置与三部分样本数；刷新缓冲区后用户才能及时看到信息。
+    // 输出网络结构、各数据集的样本数和本次训练使用的参数
     if(printf("MLP %d -> %d -> %d | tanh / Softmax / cross entropy\n"
               "Dataset: %s\nTrain: %d | validation: %d | test: %d\n"
               "SGD batch_size=1 | file order | seed=42\n"
@@ -432,18 +413,18 @@ int main(int argc, char **argv)
               config.patience, DBL_DECIMAL_DIG, config.min_delta, model_path) < 0 || fflush(stdout) != 0)
         goto output_error;
 
-    // 每轮只训练训练掩码选中的样本，随后使用该轮末的固定参数验证。
+    /*——————————————逐轮训练和验证——————————————*/
     for(int epoch = 1; epoch <= config.epochs; epoch++)
     {
-        // 先用 NaN 标记尚未产生有效损失，失败时不会把旧值误当本轮结果。
+        // 先把本轮损失设为无效值，便于发现训练中途退出的情况
         double mean_loss = NAN;
-        // 批次大小传 1：每个训练样本依次前向、反向、更新四组参数，再处理下一个样本。
+        // 从读取训练样本开始计时，前向传播、反向传播和参数更新都计入本轮耗时
         clock_t training_started = clock();
+        // 每处理一个训练样本，就用它的梯度更新两层权重和偏置
         int samples = train_epoch_selected(config.data_path, weight_in, weight_mid,
                                            bias_hid, bias_out, DATA_PIXELS, config.hidden,
                                            DATA_CLASSES, 1, config.learning_rate, &mean_loss,
                                            training, expected_samples);
-        // 训练计时包含读训练数据和更新，截止到验证开始之前。
         clock_t training_finished = clock();
         if(training_started == (clock_t)-1 || training_finished == (clock_t)-1 ||
            training_finished < training_started)
@@ -451,8 +432,9 @@ int main(int argc, char **argv)
             fprintf(stderr, "Training timer unavailable.\n");
             goto cleanup;
         }
+        // 将计时器的差值换算成秒，先转成浮点数以保留小数部分
         double training_seconds = (double)(training_finished - training_started) / CLOCKS_PER_SEC;
-        // 核对处理数、损失和轮末参数；中途出错时终止并弃用部分更新的模型。
+        // 核对训练样本数、平均损失和更新后的参数，防止用未完成的模型做验证
         if(samples != training_samples || !isfinite(mean_loss) || mean_loss < 0.0 ||
            !valid_network(weight_in, weight_mid, bias_hid, bias_out, config.hidden))
         {
@@ -460,12 +442,13 @@ int main(int argc, char **argv)
                             "Discarding the partially updated model.\n", epoch);
             goto cleanup;
         }
-        // 验证掩码与训练掩码互补；验证函数只做前向，不计算梯度或更新参数。
+        // 固定本轮训练结束时的参数，只对验证样本做前向传播
         double validation_loss = NAN, validation_accuracy = NAN;
         int evaluated = evaluate_dataset(config.data_path, weight_in, weight_mid,
                                           bias_hid, bias_out, DATA_PIXELS, config.hidden,
                                           DATA_CLASSES, validation, expected_samples,
                                           &validation_loss, &validation_accuracy);
+        // 核对验证样本数和平均损失，准确率应在 0 到 1 之间
         if(evaluated != validation_samples || !isfinite(validation_loss) ||
            validation_loss < 0.0 || !isfinite(validation_accuracy) ||
            validation_accuracy < 0.0 || validation_accuracy > 1.0)
@@ -473,14 +456,17 @@ int main(int argc, char **argv)
             fprintf(stderr, "Validation failed after epoch %d.\n", epoch);
             goto cleanup;
         }
+        // 根据验证损失判断是否刷新最佳记录，以及是否需要提前停止
         TrainDecision decision = {0};
         if(!train_control_update(&control, epoch, validation_loss, &decision))
         {
             fprintf(stderr, "Invalid training-control state after epoch %d.\n", epoch);
             goto cleanup;
         }
+        // 只要验证损失创下新低，就保存本轮模型，即使降幅还不足以重置等待轮数
         if(decision.new_best)
         {
+            // 记录最佳轮次和对应的训练配置，方便读回模型时核对
             ModelMetadata metadata = {
                 .best_epoch = control.best_epoch, .max_epochs = config.epochs,
                 .patience = config.patience, .seed = 42, .batch_size = 1,
@@ -488,6 +474,7 @@ int main(int argc, char **argv)
                 .learning_rate = config.learning_rate, .min_delta = config.min_delta,
                 .validation_loss = validation_loss
             };
+            // 先将权重和偏置复制到内存中的备份，再连同训练记录一起写入文件
             if(!model_snapshot_capture(&best_model, weight_in, weight_mid, bias_hid, bias_out) ||
                !model_save(model_path, &best_model, &metadata))
             {
@@ -497,7 +484,7 @@ int main(int argc, char **argv)
                 goto cleanup;
             }
         }
-        // 训练损失是各样本更新前的在线均值；验证损失来自同一个轮末冻结模型，时点不同。
+        // 训练损失按更新前的预测逐样本累加求平均，验证损失用轮末的同一组参数计算
         if(printf("Epoch %d/%d | online_train_loss=%.*g | validation_loss=%.*g | "
                   "validation_accuracy=%.12f%% | best_epoch=%d | no_progress=%d | train_seconds=%.6f\n",
                   epoch, config.epochs,
@@ -505,47 +492,51 @@ int main(int argc, char **argv)
                   validation_accuracy * 100.0, control.best_epoch, control.bad_epochs, training_seconds) < 0 ||
            fflush(stdout) != 0)
             goto output_error;
+        // 达到最大轮数或满足提前停止条件时，结束训练
         if(decision.reason != TRAIN_CONTINUE) break;
     }
-    /* A successful normal stop always evaluates the best validated model. */
+    /*——————————————测试最佳模型——————————————*/
+    // 最后一轮的验证损失可能更高，测试前先恢复最佳轮次的权重和偏置
     if(control.best_epoch == 0 ||
        !model_snapshot_restore(&best_model, weight_in, weight_mid, bias_hid, bias_out))
     {
         fprintf(stderr, "Could not restore the best validated model.\n");
         goto cleanup;
     }
+    // 输出停止原因、实际训练轮数及最佳模型的保存位置
     if(printf("Stopped: %s | epochs_completed=%d | best_epoch=%d | "
               "best_validation_loss=%.*g | model=%s\n",
               train_stop_reason_name(control.reason), control.epochs_completed,
               control.best_epoch, DBL_DECIMAL_DIG, control.best_loss, model_path) < 0 ||
        fflush(stdout) != 0)
         goto output_error;
-    // 最终测试只执行一次，使用已恢复的最佳轮次参数。
+    // 用恢复的模型在完整的独立测试集上评估一次
     double test_loss = NAN, test_accuracy = NAN;
     int evaluated = evaluate_dataset(config.test_path, weight_in, weight_mid,
                                       bias_hid, bias_out, DATA_PIXELS, config.hidden,
                                       DATA_CLASSES, NULL, test_samples,
                                       &test_loss, &test_accuracy);
+    // 确认测试文件里的样本都已参与评估
     if(evaluated != test_samples)
     {
         fprintf(stderr, "Final test evaluation failed.\n");
         goto cleanup;
     }
-    // 测试评估成功后输出最终 Loss/准确率；准确率内部为 0～1，这里乘 100 显示为百分比。
+    // 将正确识别的样本比例换算成百分数再输出
     if(printf("Final test | samples=%d | test_loss=%.*g | test_accuracy=%.12f%%\n"
               "Training and final test complete. Best model file is retained after exit.\n",
               evaluated, DBL_DECIMAL_DIG, test_loss, test_accuracy * 100.0) < 0 ||
        fflush(stdout) != 0)
         goto output_error;
-    // 只有训练、验证、最终测试和输出都成功，才把退出码改成 0。
+    // 训练、验证、测试和结果输出都成功后，才将返回值置为 0
     exit_code = 0;
     goto cleanup;
 
-// 标准输出失败采用独立退出码，随后与其他路径共用释放逻辑。
+// 输出失败时单独记录错误，再统一释放内存
 output_error:
     fprintf(stderr, "Could not write console output.\n");
     exit_code = 5;
-// 集中释放所有堆内存；free(NULL) 合法，因此部分初始化失败也可安全到达这里。
+// 释放模型备份、网络参数和两组样本标记
 cleanup:
     model_snapshot_release(&best_model);
     free(weight_in);
