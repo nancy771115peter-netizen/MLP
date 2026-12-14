@@ -2,7 +2,7 @@
 #ifndef TRAIN_CONTROL_H
 #define TRAIN_CONTROL_H
 
-// 每轮验证后，训练可能继续，也可能因为以下两种原因结束
+// 每轮验证后记录是否继续训练，若两种停止条件同时满足，优先记录提前停止
 typedef enum {
     TRAIN_CONTINUE = 0,       // 继续训练
     TRAIN_STOP_PATIENCE,      // 连续未达标的轮数已达到上限
@@ -12,9 +12,9 @@ typedef enum {
 // 从训练开始到结束，始终用同一个结构体记录各轮的验证情况
 typedef struct {
     int max_epochs, patience;                         // 最大训练轮数和允许连续等待的轮数
-    double min_delta;                                 // 判断降幅是否达标的阈值，用损失之差表示
+    double min_delta;                                 // 最小改善量，用参考损失与本轮损失之差判断
     int epochs_completed, best_epoch, bad_epochs;     // 已完成轮数、最佳轮次和连续未达标轮数
-    double best_loss, reference_loss;                 // 历轮最低验证损失和判断降幅时的参考损失
+    double best_loss, reference_loss;                 // 前者用于选出最佳模型，后者用于判断是否提前停止
     TrainStopReason reason;                           // 是否继续训练及停止原因
 } TrainControl;
 
@@ -31,7 +31,7 @@ int train_control_init(TrainControl *state, int max_epochs,
 
 // 从第 1 轮开始，按顺序传入每轮完整的验证结果，停止后不再接受更新
 // 首轮作为比较基准，以后只要损失更低就记录为最佳，相等时保留较早的一轮
-// 只有相对参考损失的降幅大于最小改善量，才更新参考损失并将等待计数清零
+// 参考损失减去本轮损失大于最小改善量时才更新参考值并清零，恰好相等时等待计数仍加一
 int train_control_update(TrainControl *state, int epoch,
                          double validation_loss, TrainDecision *decision);
 

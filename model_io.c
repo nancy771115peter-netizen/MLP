@@ -1,26 +1,30 @@
 /*本文件负责备份和恢复网络参数，读写模型文件，并为每次训练创建保存目录。*/
+/*——————————————文件操作所需的系统接口——————————————*/
+// 在使用可移植系统接口时，先指定接口版本，让系统头文件声明文件描述符转文件流等函数
+// 数值 200809 表示采用 2008 年版标准，末尾的字母表示长整型常量
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
 #endif
-#include "model_io.h"
-#include "data.h"
-#include <errno.h>
-#include <fcntl.h>
-#include <inttypes.h>
-#include <limits.h>
-#include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/stat.h>
-#include <time.h>
+#include "model_io.h"  // 模型备份、文件读写和保存路径的声明
+#include "data.h"      // 计算参数个数所需的像素数和类别数
+#include <errno.h>     // 区分目录已存在、数值越界等错误
+#include <fcntl.h>     // 设置文件创建方式，防止覆盖已有的临时文件
+#include <inttypes.h>  // 转换整数字段并按对应格式输出时间值
+#include <limits.h>    // 检查整数是否超过可表示的范围
+#include <math.h>      // 检查权重、偏置和损失是否为有限数
+#include <stdio.h>     // 读写模型文件，格式化目录名和文件名
+#include <stdlib.h>    // 申请和释放内存，将文本转换成数值
+#include <string.h>    // 比较字段名，复制并逐字节核对模型参数
+#include <sys/stat.h>  // 检查已有路径是否为目录，指定文件访问权限
+#include <time.h>      // 用当前时间生成本次训练的目录名
+// 创建目录、取得进程编号和替换文件所用的函数因操作系统而异
 #ifdef _WIN32
-#include <direct.h>
-#include <io.h>
-#include <process.h>
-#include <windows.h>
+#include <direct.h>    // 创建目录
+#include <io.h>        // 打开和关闭文件，将文件描述符转换成文件流
+#include <process.h>   // 取得当前进程编号
+#include <windows.h>   // 用校验通过的临时文件替换原模型文件
 #else
-#include <unistd.h>
+#include <unistd.h>    // 取得进程编号并关闭文件描述符
 #endif
 
 /*——————————————模型参数检查——————————————*/
@@ -129,7 +133,7 @@ int model_snapshot_capture(ModelSnapshot *model,
 int model_snapshot_restore(const ModelSnapshot *model,
     double *weight_in, double *weight_mid, double *bias_hid, double *bias_out)
 {
-    // 先确认备份有效，且接收参数的四个数组都已分配
+    // 先确认备份有效且四个输出指针都非空，接收数组的长度由调用者保证
     if(!valid_model(model) || weight_in == NULL || weight_mid == NULL ||
        bias_hid == NULL || bias_out == NULL) return 0;
     memcpy(weight_in, model->weight_in, (size_t)DATA_PIXELS * (size_t)model->hidden * sizeof(double));
@@ -315,7 +319,7 @@ int model_save(const char *path, const ModelSnapshot *model, const ModelMetadata
         meta->max_epochs, meta->patience, meta->learning_rate, meta->min_delta,
         meta->best_epoch, meta->validation_loss, meta->training_samples,
         meta->validation_samples, parameter_count(model->hidden)) >= 0;
-    // 按内存中的排列顺序逐个写入参数，最后写入结束标记
+    // 按两组权重、两组偏置的顺序逐个写入参数，最后写入结束标记
     for(size_t i = 0; valid && i < parameter_count(model->hidden); i++)
         valid = fprintf(fp, "%a\n", model->storage[i]) >= 0;
     if(valid) valid = fputs("end\n", fp) != EOF;
@@ -358,7 +362,7 @@ static int make_directory(const char *path)
 #endif
 }
 
-// 为本次训练单独创建目录，返回最佳模型的完整保存路径
+// 为本次训练单独创建目录，成功后将最佳模型的路径写入调用者提供的数组
 int model_create_run(const char *parent, char *path, size_t capacity)
 {
     // 预留子目录名和模型文件名所需的空间
@@ -372,7 +376,7 @@ int model_create_run(const char *parent, char *path, size_t capacity)
 #else
     long process_id = (long)getpid();
 #endif
-    // 父目录已存在时，检查同名路径确实是目录
+    // 创建父目录失败时，只有同名路径已经存在且确实是目录才可继续
     if(make_directory(parent) != 0)
     {
         struct stat info;
@@ -394,7 +398,7 @@ int model_create_run(const char *parent, char *path, size_t capacity)
             memcpy(path, candidate, (size_t)n + 1);
             return 1;
         }
-        // 只有目录重名才需要重试，其他错误直接返回失败
+        // 只有同名路径已存在时才更换序号重试，其他错误直接返回失败
         if(errno != EEXIST) return 0;
     }
     return 0;

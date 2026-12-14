@@ -15,7 +15,8 @@ ROOT = Path(__file__).resolve().parent
 SOURCES = ("main.c", "mlp.c", "data.c", "train.c", "train_control.c", "model_io.c")
 EPOCH_COUNT = 20
 SEED = 42
-# Width and rate comparisons share the H=32, lr=0.01 run.
+# 隐藏层规模和学习率两组实验共用同一组基准结果，隐藏层有 32 个神经元，学习率为 0.01
+# 各项依次为代码分支、隐藏层大小、学习率、批量大小和动量系数
 CASES = {
     "width16": ("main", 16, 0.01, 1, 0.0),
     "baseline": ("main", 32, 0.01, 1, 0.0),
@@ -25,6 +26,7 @@ CASES = {
     "batch32": ("mini-batch", 32, 0.01, 32, 0.0),
     "momentum09": ("momentum", 32, 0.01, 1, 0.9),
 }
+# 按训练程序的输出格式提取样本数、逐轮指标、停止原因和最终测试结果
 NUMBER = r"([-+0-9.eE]+)"
 SPLIT = re.compile(r"Train: (\d+) \| validation: (\d+) \| test: (\d+)")
 EPOCH = re.compile(
@@ -39,10 +41,12 @@ STOP = re.compile(
 TEST = re.compile(rf"Final test \| samples=(\d+) \| test_loss={NUMBER} \| test_accuracy={NUMBER}%")
 
 
+# 在项目根目录执行命令，去掉输出两端的空白，便于记录版本信息
 def capture(command):
     return subprocess.check_output(command, cwd=ROOT, text=True, encoding="utf-8").strip()
 
 
+# 将指定目录下的源文件编译成独立的可执行程序
 def compile_program(source_dir, executable, sources=SOURCES):
     executable.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
@@ -52,6 +56,7 @@ def compile_program(source_dir, executable, sources=SOURCES):
     )
 
 
+# 按分支当前的提交编号提取源文件，同一版本的不同参数组合共用一份源码
 def sources_at(branch):
     revision = capture(["git", "rev-parse", f"refs/heads/{branch}"])
     source_dir = ROOT / "build" / revision
@@ -63,6 +68,7 @@ def sources_at(branch):
     return revision, source_dir
 
 
+# 以第一条记录的字段名作为表头，每条记录写入一行
 def write_csv(path, rows):
     with path.open("w", encoding="utf-8", newline="") as csv_file:
         writer = csv.DictWriter(csv_file, fieldnames=rows[0].keys())
@@ -71,7 +77,7 @@ def write_csv(path, rows):
 
 
 def read_metrics(stdout, settings):
-    # A completed run must have the full sequence of validated epochs and one test.
+    # 每次实验都应有数据集划分记录、完整的逐轮验证结果、一次停止记录和一次测试结果
     split = SPLIT.search(stdout)
     stop_matches = list(STOP.finditer(stdout))
     test_matches = list(TEST.finditer(stdout))
@@ -82,9 +88,11 @@ def read_metrics(stdout, settings):
     test_count, test_loss, test_accuracy = test_matches[0].groups()
     if int(test_count) != expected_test or int(completed) != EPOCH_COUNT or reason != "max_epochs":
         raise ValueError("Unexpected test count or epoch budget")
+    # 最后一批即使没有凑满也会更新一次，所以更新次数要向上取整
     updates_per_epoch = math.ceil(training_count / settings["batch_size"])
     history = []
     accumulated_seconds = 0.0
+    # 按轮次检查记录是否连续，累计训练耗时只计算各轮训练部分
     for match in EPOCH.finditer(stdout):
         epoch, max_epochs, train_loss, val_loss, val_accuracy, best, _, seconds = match.groups()
         if int(epoch) != len(history) + 1 or int(max_epochs) != EPOCH_COUNT:
@@ -100,6 +108,7 @@ def read_metrics(stdout, settings):
         })
     if len(history) != EPOCH_COUNT or not 1 <= int(best_epoch) <= len(history):
         raise ValueError("Missing epochs or invalid best-model selection")
+    # 用逐轮记录核对最佳轮次，损失相同时取最早出现的一轮
     best = history[int(best_epoch) - 1]
     if best["validation_loss"] != float(best_loss) or best != min(history, key=lambda row: row["validation_loss"]):
         raise ValueError("Saved model is not the minimum validation-loss checkpoint")
@@ -114,6 +123,7 @@ def read_metrics(stdout, settings):
     }
 
 
+# 运行一组实验，将使用的参数、日志、最佳模型和逐轮数据放在同一目录下
 def run_case(case, output_root, data_files, compiler):
     branch, hidden, rate, batch_size, momentum = CASES[case]
     revision, source_dir = sources_at(branch)
@@ -125,6 +135,7 @@ def run_case(case, output_root, data_files, compiler):
         "momentum": momentum, "epochs": EPOCH_COUNT, "seed": SEED, "patience": 0,
         "min_delta": 0, "compiler": compiler, "dataset_sha256": data_files,
     }
+    # 只有配置相同且逐轮结果文件仍在时才跳过已完成的实验
     if metadata.exists():
         recorded = json.loads(metadata.read_text(encoding="utf-8"))
         if recorded["settings"] != settings or not (case_dir / "epochs.csv").is_file():
@@ -135,16 +146,19 @@ def run_case(case, output_root, data_files, compiler):
     executable = source_dir / "mlp.exe"
     if not executable.exists():
         compile_program(source_dir, executable)
+    # 统一训练轮数并关闭提前停止，便于在相同轮次比较各组结果
     arguments = [
         "--dataset", "dataset/train.csv", "--test-dataset", "dataset/test.csv",
         "--hidden", str(hidden), "--learning-rate", str(rate), "--epochs", str(EPOCH_COUNT),
         "--patience", "0", "--min-delta", "0", "--model-dir", str(case_dir / "models"),
     ]
+    # 只向实现对应算法的分支传入批量大小或动量系数
     if branch == "mini-batch":
         arguments += ["--batch-size", str(batch_size)]
     if branch == "momentum":
         arguments += ["--momentum", str(momentum)]
     print(f"{case}: training {EPOCH_COUNT} epochs", flush=True)
+    # 单独记录整个训练程序的运行时间，其中还包括验证、模型保存和测试
     started = perf_counter()
     with (case_dir / "console.txt").open("wb") as log:
         subprocess.run([str(executable), *arguments], cwd=ROOT,
@@ -156,6 +170,7 @@ def run_case(case, output_root, data_files, compiler):
     model_path = ROOT / summary["model_file"]
     if not model_path.is_file():
         raise ValueError("Expected best-model file was not written by the trainer")
+    # 确认最佳模型文件存在后，再保存逐轮指标和本次实验的完整记录
     write_csv(case_dir / "epochs.csv", history)
     metadata.write_text(json.dumps(
         {"settings": settings, "arguments": arguments, "summary": summary}, indent=2
@@ -163,6 +178,7 @@ def run_case(case, output_root, data_files, compiler):
     print(f"{case}: test accuracy {summary['test_accuracy_pct']:.3f}%", flush=True)
 
 
+# 记录数据文件的校验值和编译器版本，便于核对各组实验使用的环境
 def run_experiments(cases, output_root):
     data_files = {}
     for name in ("train.csv", "test.csv", "label_map.csv"):
@@ -171,6 +187,7 @@ def run_experiments(cases, output_root):
     compiler = capture(["gcc", "-dumpfullversion"])
     for case in cases:
         run_case(case, output_root, data_files, compiler)
+    # 汇总输出目录中所有已完成的实验，保留以前单独运行的组别
     summaries = []
     for case in CASES:
         path = output_root / case / "run.json"
@@ -196,6 +213,7 @@ def main():
     experiment.add_argument("--output", default="results", type=Path,
                             help="Path relative to the repository root")
     args = parser.parse_args()
+    # 单独构建时使用当前工作目录的源码，运行对照实验时使用各分支已提交的版本
     if args.action == "build":
         compile_program(ROOT, ROOT / "build" / "mlp.exe")
     else:
