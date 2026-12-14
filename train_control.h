@@ -1,35 +1,41 @@
+/*本文件记录每轮验证后的训练状态，用来判断是否保存模型以及何时停止训练。*/
 #ifndef TRAIN_CONTROL_H
 #define TRAIN_CONTROL_H
 
+// 每轮验证后，训练可能继续，也可能因为以下两种原因结束
 typedef enum {
-    TRAIN_CONTINUE = 0,
-    TRAIN_STOP_PATIENCE,
-    TRAIN_STOP_MAX_EPOCHS
+    TRAIN_CONTINUE = 0,       // 继续训练
+    TRAIN_STOP_PATIENCE,      // 连续未达标的轮数已达到上限
+    TRAIN_STOP_MAX_EPOCHS     // 已完成规定的最大训练轮数
 } TrainStopReason;
 
+// 从训练开始到结束，始终用同一个结构体记录各轮的验证情况
 typedef struct {
-    int max_epochs, patience;
-    double min_delta;
-    int epochs_completed, best_epoch, bad_epochs;
-    double best_loss, reference_loss;
-    TrainStopReason reason;
+    int max_epochs, patience;                         // 最大训练轮数和允许连续等待的轮数
+    double min_delta;                                 // 判断降幅是否达标的阈值，用损失之差表示
+    int epochs_completed, best_epoch, bad_epochs;     // 已完成轮数、最佳轮次和连续未达标轮数
+    double best_loss, reference_loss;                 // 历轮最低验证损失和判断降幅时的参考损失
+    TrainStopReason reason;                           // 是否继续训练及停止原因
 } TrainControl;
 
+// 主程序根据本轮的判断结果决定是否备份模型、是否开始下一轮
 typedef struct {
-    int new_best;
-    TrainStopReason reason;
+    int new_best;                                     // 首轮或验证损失严格低于原来的最低值时为 1
+    TrainStopReason reason;                           // 是否继续训练及停止原因
 } TrainDecision;
 
-/* Return 1 on success, 0 on invalid input. Failed calls change no outputs.
- * patience=0 disables early stopping. min_delta is an absolute Loss change.
- * Feed only complete, validated epochs in consecutive order, starting at 1.
- * A strict new minimum updates best_epoch even without significant progress.
- * Significant progress is measured against the last significant reference.
- * Ties keep the earlier model. No updates are accepted after a stop decision. */
+// 设置最大训练轮数、等待轮数和最小改善量，等待轮数为 0 时关闭提前停止
+// 初始化和更新成功时返回 1，参数有误时返回 0，保留原来的状态和输出
 int train_control_init(TrainControl *state, int max_epochs,
                        int patience, double min_delta);
+
+// 从第 1 轮开始，按顺序传入每轮完整的验证结果，停止后不再接受更新
+// 首轮作为比较基准，以后只要损失更低就记录为最佳，相等时保留较早的一轮
+// 只有相对参考损失的降幅大于最小改善量，才更新参考损失并将等待计数清零
 int train_control_update(TrainControl *state, int epoch,
                          double validation_loss, TrainDecision *decision);
+
+// 将本轮的训练状态转换为日志中使用的字符串
 const char *train_stop_reason_name(TrainStopReason reason);
 
 #endif
