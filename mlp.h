@@ -10,14 +10,14 @@
 double loss(double *label, int size, double *predict);
 
 // 根据输出层归一化前的值和真实类别编号计算交叉熵
-// 先减去最大值再求指数，避免数值溢出
+// 先减去最高分再求指数，避免溢出，类别越界或数值无效时返回非数值
 double loss_from_logits(const double *logits, int size, int target);
 
 // 数组非空且每个元素都是有限数时返回 1，否则返回 0
 int finite_array(const double *values, int size);
 
 /*——————————————网络初始化和前向传播——————————————*/
-// 将各个权重随机初始化到 -0.1 到 0.1 之间，随机种子由调用者事先设置
+// 将权重随机初始化到区间 [-0.1, 0.1] 内，随机种子由调用者事先设置
 void init_weight(double *weight, int size);
 
 // 将输出层各类别的得分转换为预测概率，各类别的概率之和为 1
@@ -28,7 +28,7 @@ void apply_hidden_activation(double *z, double *a, int size);
 
 // 分别为两层权重和两层偏置申请内存，随机初始化权重，并将偏置清零
 // 传入四个不同的指针变量的地址，各指针应事先置空
-// 成功返回 1，用完后由调用者分别释放四个数组，失败返回 0
+// 失败返回 0，成功返回 1，成功后由调用者分别释放这四个数组
 int init_network(
     double **weight_in, double **weight_mid,
     double **bias_hid, double **bias_out,
@@ -56,7 +56,7 @@ void calculate_hidden_delta(
     double *stim_curr, double *delta_curr,
     int size_curr, int size_next);
 
-// 由预测概率和真实标签求出输出层误差，再把误差传回隐藏层
+// 预测概率减去独热标签得到输出层误差信号，再用更新前的权重把误差传回隐藏层
 // 分别写入两层权重和偏置的梯度，保留原来的参数值
 void backpropagate(
     double *label, double *out, double *in, double *hid_stim,
