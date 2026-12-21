@@ -1,11 +1,10 @@
 /*本文件统一实现逐样本 SGD、小批量 SGD 和动量法的训练与评估。*/
 #include "train.h"
 #include "pixel.h"
-#include "rng.h"
 #include <math.h>
 #include <stdlib.h>
 
-/*——————————————训练状态和洗牌——————————————*/
+/*——————————————训练状态、洗牌和图像增强——————————————*/
 int trainer_init(Trainer *t, Network *net, int batch_size, double momentum, int seed)
 {
     if(!t || t->net || !network_valid(net) || batch_size < 1 || seed <= 0 ||
@@ -38,6 +37,16 @@ void trainer_release(Trainer *t)
     *t = (Trainer){0};
 }
 
+// xorshift32 的起始状态必须非零，每次调用后将新状态写回原位置
+static inline uint32_t next_random(uint32_t *state)
+{
+    uint32_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    return *state = x;
+}
+
 // Fisher-Yates 洗牌。每次从尚未排定的前 i 个下标中随机选一个，放到第 i 个位置
 static void shuffle_order(int *order, int count, uint32_t *rng)
 {
@@ -53,6 +62,25 @@ static void shuffle_order(int *order, int count, uint32_t *rng)
         order[i-1] = order[j];
         order[j] = tmp;
     }
+}
+
+// 将随机数缩放到以 0 为中心、最大偏移量为 radius 的范围内
+static double symmetric(uint32_t *state, double radius)
+{
+    return radius * (2.0 * next_random(state) / UINT32_MAX - 1.0);
+}
+
+// 分步取随机数，保证同一种子下六个参数的抽取顺序固定
+static ImageTransform random_transform(uint32_t *rng, double strength)
+{
+    ImageTransform map;
+    map.dx = symmetric(rng, 1.7 * strength);
+    map.dy = symmetric(rng, 1.7 * strength);
+    map.sx = 1.0 + symmetric(rng, 0.14 * strength);
+    map.sy = 1.0 + symmetric(rng, 0.14 * strength);
+    map.tilt = symmetric(rng, 0.14 * strength);
+    map.shear = symmetric(rng, 0.13 * strength);
+    return map;
 }
 
 /*——————————————三种参数更新方式——————————————*/
@@ -176,7 +204,8 @@ int train_epoch(Trainer *t, const Dataset *data, DataSplit *split,
         // 开启增强后仍保留约五分之一的原图。新图只在处理当前样本时使用
         if(augmentation > 0 && next_random(&t->image_rng) % 5 != 0)
         {
-            transform_image(x, image, augmentation, &t->image_rng);
+            ImageTransform map = random_transform(&t->image_rng, augmentation);
+            transform_image(x, image, map);
             x = image;
         }
         total += train_step(t, x, sample->label, rate);

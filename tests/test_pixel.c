@@ -6,18 +6,21 @@
 #include <stdio.h>
 #include <string.h>
 
-// 相同种子应产生相同结果。零强度时连图像的四条边也应原样保留
+// 恒等变换应完整保留四条边。向右下方采样半个像素时，四个邻点权重各为 1/4
 static void check_transform(void)
 {
-    double src[DATA_PIXELS], a[DATA_PIXELS], b[DATA_PIXELS];
+    double src[DATA_PIXELS], dst[DATA_PIXELS];
     for(int p = 0; p < DATA_PIXELS; p++) src[p] = (p % 256) / 255.0;
-    uint32_t first = 11, second = 11;
-    transform_image(src, a, 1.3, &first);
-    transform_image(src, b, 1.3, &second);
-    assert(!memcmp(a, b, sizeof(a)) && memcmp(src, a, sizeof(a)));
-    for(int p = 0; p < DATA_PIXELS; p++) assert(a[p] >= 0 && a[p] <= 1.0);
-    transform_image(src, b, 0.0, &first);
-    assert(!memcmp(src, b, sizeof(src)));
+    ImageTransform map = {.sx = 1.0, .sy = 1.0};
+    transform_image(src, dst, map);
+    assert(!memcmp(src, dst, sizeof(src)));
+
+    map.dx = map.dy = 0.5;
+    transform_image(src, dst, map);
+    double expected = (src[0] + src[1] + src[32] + src[33]) / 4.0;
+    assert(fabs(dst[0] - expected) < 1e-12);
+    assert(dst[DATA_PIXELS-1] == 0.25 * src[DATA_PIXELS-1]);
+    for(int p = 0; p < DATA_PIXELS; p++) assert(dst[p] >= 0 && dst[p] <= 1.0);
 }
 
 static void check_batch(void)
@@ -33,9 +36,11 @@ static void check_batch(void)
     assert(trainer_init(&t, &net, 4, 0.0, 42));
 
     // 两个训练样本都为第 0 类。初始预测为均匀分布，未满的批次应除以 2
+    uint32_t image_rng = t.image_rng;
     double loss = -1.0;
     assert(train_epoch(&t, &data, &split, 0, 0, NAN, &loss) == -1 && loss == -1.0);
     assert(train_epoch(&t, &data, &split, 0, 0, 0.1, &loss) == 2);
+    assert(t.image_rng == image_rng);
     assert(fabs(loss - log(DATA_CLASSES)) < 1e-12);
     assert(fabs(net.bias_out[0] - 0.1 * (1.0 - 1.0 / DATA_CLASSES)) < 1e-12);
     assert(fabs(net.bias_out[1] + 0.1 / DATA_CLASSES) < 1e-12);
@@ -47,6 +52,7 @@ static void check_batch(void)
     Sample copy[3];
     memcpy(copy, rows, sizeof(rows));
     assert(train_epoch(&t, &data, &split, 1, 1, 0.01, &loss) == 2);
+    assert(t.image_rng != image_rng);
     assert(!memcmp(copy, rows, sizeof(rows)));
     trainer_release(&t);
     network_release(&net);

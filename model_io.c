@@ -1,12 +1,15 @@
 /*本文件负责读写模型文件，并为每次训练创建保存目录。*/
 /*——————————————文件操作所需的系统接口——————————————*/
+
 // 在使用可移植系统接口时，先指定接口版本，让系统头文件声明文件描述符转文件流等函数
 // 数值 200809 表示采用 2008 年版标准，末尾的字母表示长整型常量
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
 #endif
+
 #include "model_io.h"  // 文件读写和保存路径的声明
 #include "data.h"      // 计算参数个数所需的像素数和类别数
+
 #include <errno.h>     // 区分目录已存在、数值越界等错误
 #include <fcntl.h>     // 设置文件创建方式，防止覆盖已有的临时文件
 #include <inttypes.h>  // 转换整数字段并按对应格式输出时间值
@@ -19,12 +22,12 @@
 #include <time.h>      // 用当前时间生成本次训练的目录名
 // 创建目录、取得进程编号和替换文件所用的函数因操作系统而异
 #ifdef _WIN32
-#include <direct.h>    // 创建目录
-#include <io.h>        // 打开和关闭文件，将文件描述符转换成文件流
-#include <process.h>   // 取得当前进程编号
-#include <windows.h>   // 用校验通过的临时文件替换原模型文件
+    #include <direct.h>    // 创建目录
+    #include <io.h>        // 打开和关闭文件，将文件描述符转换成文件流
+    #include <process.h>   // 取得当前进程编号
+    #include <windows.h>   // 用校验通过的临时文件替换原模型文件
 #else
-#include <unistd.h>    // 取得进程编号并关闭文件描述符
+    #include <unistd.h>    // 取得进程编号并关闭文件描述符
 #endif
 
 /*——————————————模型参数检查——————————————*/

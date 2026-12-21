@@ -3,11 +3,17 @@
 #define PIXEL_H
 
 #include "data.h"
-#include <stdint.h>
 
-// 以图像中心为原点随机平移、缩放和倾斜。采用双线性插值，图像外的灰度按零计算
+// 从目标图反推原图采样位置，两个坐标系均以图像中心为原点
+typedef struct
+{
+    double dx, dy;       // 横向、纵向偏移量，单位为像素
+    double sx, sy;       // 两个方向的采样间距，均为 1 时不缩放
+    double tilt, shear;  // tilt 使两个方向反向偏移，shear 额外改变横向偏移
+} ImageTransform;
+
 // 原图 src 和结果 dst 各有 DATA_PIXELS 个元素，不能重叠。变换不修改原图
-// strength 取 0 到 2，越大时允许的变形越大。rng 指向当前训练专用的非零随机数状态
-void transform_image(const double *src, double *dst, double strength, uint32_t *rng);
+// 按给定参数做双线性插值，图像外的灰度按零计算
+void transform_image(const double *src, double *dst, ImageTransform map);
 
 #endif
